@@ -9,7 +9,9 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.MerchantInventory;
 import org.bukkit.inventory.MerchantRecipe;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -58,19 +60,30 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         getLogger().info("villager_reroller advertised " + RerollCodec.CHANNEL + " to " + player.getName());
     }
 
+    record Config(
+            boolean enabled,
+            boolean requirePermission,
+            String permission,
+            boolean freshOnly,
+            int cooldownTicks,
+            double maxDistance,
+            int costKind,
+            int costAmount) {
+    }
+
     private void onMessage(Player player, byte[] message) {
         Object decoded = RerollCodec.decode(message);
         if (!(decoded instanceof RerollCodec.Request request)) {
             return;
         }
-        if (!getConfig().getBoolean("enabled", true)) {
-            reply(player, request.nonce(), RerollCodec.Deny.DISABLED);
+        RerollCodec.Deny deny = validate(player, request.entityId());
+        if (deny != RerollCodec.Deny.OK) {
+            reply(player, request.nonce(), deny);
             return;
         }
         Villager villager = villager(player, request.entityId());
-        RerollCodec.Deny deny = validate(player, villager);
-        if (deny != RerollCodec.Deny.OK) {
-            reply(player, request.nonce(), deny);
+        if (villager == null) {
+            reply(player, request.nonce(), RerollCodec.Deny.NOT_TRADING);
             return;
         }
         if (!charge(player)) {
@@ -92,24 +105,34 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         getLogger().info("villager_reroller rerolled villager " + villager.getEntityId() + " for " + player.getName());
     }
 
-    private RerollCodec.Deny validate(Player player, Villager villager) {
-        if (villager == null) {
-            return RerollCodec.Deny.NOT_VILLAGER;
+    private RerollCodec.Deny validate(Player player, int entityId) {
+        return validate(player, entityId, config(), lastTick);
+    }
+
+    static RerollCodec.Deny validate(Player player, int entityId, Config config, Map<UUID, Long> lastTick) {
+        if (!config.enabled()) {
+            return RerollCodec.Deny.DISABLED;
         }
-        if (requirePermission() && !player.hasPermission(permission())) {
+        if (config.requirePermission() && !player.hasPermission(config.permission())) {
             return RerollCodec.Deny.PERMISSION;
         }
-        Villager.Profession profession = villager.getProfession();
-        if (profession == Villager.Profession.NONE || profession == Villager.Profession.NITWIT) {
-            return RerollCodec.Deny.NO_PROFESSION;
-        }
-        if (!(player.getOpenInventory().getTopInventory() instanceof org.bukkit.inventory.MerchantInventory merchant)
-                || merchant.getMerchant() != villager) {
+        InventoryView openInventory = player.getOpenInventory();
+        if (openInventory == null || !(openInventory.getTopInventory() instanceof MerchantInventory merchant)) {
             return RerollCodec.Deny.NOT_TRADING;
         }
+        if (!(merchant.getMerchant() instanceof Villager villager) || !villager.isValid()) {
+            return RerollCodec.Deny.NOT_VILLAGER;
+        }
+        if (villager.getEntityId() != entityId) {
+            return RerollCodec.Deny.NOT_TRADING;
+        }
+        Villager.Profession profession = villager.getProfession();
+        if (profession == null || profession == Villager.Profession.NONE || profession == Villager.Profession.NITWIT) {
+            return RerollCodec.Deny.NO_PROFESSION;
+        }
         boolean same = player.getWorld().equals(villager.getWorld());
-        double distance = player.getLocation().distanceSquared(villager.getLocation());
-        if (RerollRules.tooFar(same, distance, maxDistance())) {
+        double distance = same ? player.getLocation().distanceSquared(villager.getLocation()) : Double.POSITIVE_INFINITY;
+        if (RerollRules.tooFar(same, distance, config.maxDistance())) {
             return RerollCodec.Deny.TOO_FAR;
         }
         boolean used = false;
@@ -119,14 +142,15 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
                 break;
             }
         }
-        if (RerollRules.locked(freshOnly(), villager.getVillagerLevel(), villager.getVillagerExperience(), used)) {
+        if (RerollRules.locked(config.freshOnly(), villager.getVillagerLevel(), villager.getVillagerExperience(), used)) {
             return RerollCodec.Deny.LOCKED;
         }
         long last = lastTick.getOrDefault(player.getUniqueId(), -1L);
-        if (RerollRules.coolingDown(worldTick(player), last, cooldownTicks())) {
+        if (RerollRules.coolingDown(worldTick(player), last, config.cooldownTicks())) {
             return RerollCodec.Deny.COOLDOWN;
         }
-        if (!RerollRules.canAfford(costKind(), costAmount(), countEmeralds(player), player.getTotalExperience())) {
+        int emeralds = config.costKind() == RerollCodec.COST_EMERALDS ? countEmeralds(player) : 0;
+        if (!RerollRules.canAfford(config.costKind(), config.costAmount(), emeralds, player.getTotalExperience())) {
             return RerollCodec.Deny.COST;
         }
         return RerollCodec.Deny.OK;
@@ -152,11 +176,15 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         return true;
     }
 
-    private Villager villager(Player player, int entityId) {
-        for (org.bukkit.entity.Entity entity : player.getWorld().getEntities()) {
-            if (entity.getEntityId() == entityId && entity instanceof Villager villager && villager.isValid()) {
-                return villager;
-            }
+    static Villager villager(Player player, int entityId) {
+        InventoryView openInventory = player.getOpenInventory();
+        if (openInventory == null || !(openInventory.getTopInventory() instanceof MerchantInventory merchant)) {
+            return null;
+        }
+        if (merchant.getMerchant() instanceof Villager villager
+                && villager.isValid()
+                && villager.getEntityId() == entityId) {
+            return villager;
         }
         return null;
     }
@@ -188,7 +216,7 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         return left == 0;
     }
 
-    private int countEmeralds(Player player) {
+    private static int countEmeralds(Player player) {
         int count = 0;
         for (ItemStack stack : player.getInventory().getContents()) {
             if (stack != null && stack.getType() == org.bukkit.Material.EMERALD) {
@@ -238,7 +266,19 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         return RerollCodec.costKind(getConfig().getString("cost", "free"));
     }
 
-    private long worldTick(Player player) {
+    private Config config() {
+        return new Config(
+                getConfig().getBoolean("enabled", true),
+                requirePermission(),
+                permission(),
+                freshOnly(),
+                cooldownTicks(),
+                maxDistance(),
+                costKind(),
+                costAmount());
+    }
+
+    private static long worldTick(Player player) {
         return player.getWorld().getFullTime();
     }
 }
