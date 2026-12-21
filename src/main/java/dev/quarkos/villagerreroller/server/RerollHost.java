@@ -15,6 +15,8 @@ import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * Authoritative reroll. The packet is ignored unless this process is a dedicated
@@ -189,19 +191,80 @@ public final class RerollHost {
         *///?}
     }
 
-    private static boolean permitted(ServerPlayer player) {
-        if (!settings.requirePermission()) {
-            return true;
+    private static final String FABRIC_PERMISSIONS_CLASS = "me.lucko.fabric.api.permissions.v0.Permissions";
+
+    private static final class FabricPermissionsHolder {
+        static final Method CHECK = resolvePermissionsCheck(FABRIC_PERMISSIONS_CLASS, Entity.class);
+    }
+
+    static Method resolvePermissionsCheck(String className, Class<?> entityType) {
+        try {
+            Class<?> permissions = Class.forName(className);
+            return permissions.getMethod("check", entityType, String.class, int.class);
+        } catch (ReflectiveOperationException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    static Boolean invokePermissionsCheck(Method check, Object entity, String permission, int opLevel) {
+        if (check == null) {
+            return null;
         }
         try {
-            Class<?> permissions = Class.forName("me.lucko.fabric.api.permissions.v0.Permissions");
-            Method check = permissions.getMethod("check", Entity.class, String.class, int.class);
-            Object result = check.invoke(null, player, settings.permission(), settings.opLevel());
+            Object result = check.invoke(null, entity, permission, opLevel);
             if (result instanceof Boolean allowed) {
                 return allowed;
             }
         } catch (ReflectiveOperationException ignored) {
             // No permissions mod on the server. Op level is the fallback.
+        }
+        return null;
+    }
+
+    static final class PermissionsCheckResolver {
+        private final Supplier<Method> lookup;
+        private volatile boolean resolved;
+        private Method cached;
+
+        PermissionsCheckResolver(Supplier<Method> lookup) {
+            this.lookup = lookup;
+        }
+
+        Method resolve() {
+            if (!resolved) {
+                synchronized (this) {
+                    if (!resolved) {
+                        cached = lookup.get();
+                        resolved = true;
+                    }
+                }
+            }
+            return cached;
+        }
+
+        boolean permitted(boolean requirePermission, Object entity, String permission, int opLevel, BooleanSupplier opFallback) {
+            if (!requirePermission) {
+                return true;
+            }
+            Boolean allowed = invokePermissionsCheck(resolve(), entity, permission, opLevel);
+            if (allowed != null) {
+                return allowed;
+            }
+            return opFallback.getAsBoolean();
+        }
+    }
+
+    private static boolean permitted(ServerPlayer player) {
+        if (!settings.requirePermission()) {
+            return true;
+        }
+        Boolean allowed = invokePermissionsCheck(
+                FabricPermissionsHolder.CHECK,
+                player,
+                settings.permission(),
+                settings.opLevel());
+        if (allowed != null) {
+            return allowed;
         }
         //? if >=1.21.11 {
         return player.permissions().hasPermission(new net.minecraft.server.permissions.Permission.HasCommandLevel(
