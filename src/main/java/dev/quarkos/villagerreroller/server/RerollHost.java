@@ -22,10 +22,12 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class RerollHost {
     private static final Logger LOGGER = LoggerFactory.getLogger("villager_reroller");
+    static final long DENY_COOLDOWN_TICKS = 10L;
 
     private static ServerSettings settings = ServerSettings.defaults();
     private static Transport transport;
     private static final Map<UUID, Long> LAST = new ConcurrentHashMap<>();
+    private static final Map<UUID, Long> LAST_DENY = new ConcurrentHashMap<>();
 
     private RerollHost() {
     }
@@ -39,6 +41,8 @@ public final class RerollHost {
     public static void bind(Transport bound, ServerSettings loaded) {
         transport = bound;
         settings = loaded == null ? ServerSettings.defaults() : loaded.sanitize();
+        LAST.clear();
+        LAST_DENY.clear();
         LOGGER.info(
                 "villager_reroller server config enabled={} cost={} amount={} cooldownTicks={} permission={} requirePermission={} opLevel={} freshOnly={} maxDistance={}",
                 settings.enabled(),
@@ -65,6 +69,18 @@ public final class RerollHost {
         }
         transport.send(player, RerollCodec.hello(settings.hello()));
         LOGGER.info("villager_reroller advertised {} to {}", RerollCodec.CHANNEL, name(player));
+    }
+
+    public static void onDisconnect(ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        UUID id = player.getUUID();
+        if (id == null) {
+            return;
+        }
+        LAST.remove(id);
+        LAST_DENY.remove(id);
     }
 
     public static void handle(ServerPlayer player, byte[] packet) {
@@ -138,10 +154,27 @@ public final class RerollHost {
         if (transport == null || !transport.canSend(player)) {
             return;
         }
+        if (deny != RerollCodec.Deny.OK && throttleDenial(player)) {
+            return;
+        }
         transport.send(player, RerollCodec.result(new RerollCodec.Result(nonce, deny)));
         if (deny != RerollCodec.Deny.OK && deny != RerollCodec.Deny.COOLDOWN) {
-            LOGGER.info("villager_reroller denied {} for {}: {}", deny, name(player), RerollCodec.CHANNEL);
+            LOGGER.debug("villager_reroller denied {} for {}: {}", deny, name(player), RerollCodec.CHANNEL);
         }
+    }
+
+    private static boolean throttleDenial(ServerPlayer player) {
+        UUID id = player.getUUID();
+        if (id == null) {
+            return false;
+        }
+        long now = gameTime(player);
+        Long last = LAST_DENY.get(id);
+        if (last != null && now >= last && now - last < DENY_COOLDOWN_TICKS) {
+            return true;
+        }
+        LAST_DENY.put(id, now);
+        return false;
     }
 
     private static Villager villager(ServerPlayer player, int entityId) {

@@ -81,6 +81,7 @@ public final class FabricChannels {
         }, settings);
         //?}
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> RerollHost.onJoin(handler.getPlayer()));
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> RerollHost.onDisconnect(handler.getPlayer()));
     }
 }
 //?}

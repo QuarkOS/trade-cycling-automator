@@ -86,6 +86,7 @@ public final class NeoForgeChannels {
             }
         }, settings);
         NeoForge.EVENT_BUS.addListener(NeoForgeChannels::onLogin);
+        NeoForge.EVENT_BUS.addListener(NeoForgeChannels::onLogout);
     }
 
     public static void registerClient() {
@@ -200,6 +201,12 @@ public final class NeoForgeChannels {
     private static void onLogin(PlayerEvent.PlayerLoggedInEvent event) {
         if (event.getEntity() instanceof ServerPlayer player) {
             RerollHost.onJoin(player);
+        }
+    }
+
+    private static void onLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            RerollHost.onDisconnect(player);
         }
     }
 
