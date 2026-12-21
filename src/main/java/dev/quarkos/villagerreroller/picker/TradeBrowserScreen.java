@@ -4,7 +4,6 @@ import dev.quarkos.villagerreroller.client.LibrarianTracker;
 import dev.quarkos.villagerreroller.client.McBridge;
 import dev.quarkos.villagerreroller.config.AutomatorConfig;
 import dev.quarkos.villagerreroller.config.PickFiles;
-import dev.quarkos.villagerreroller.config.ProfessionPicks;
 import dev.quarkos.villagerreroller.config.VillagerRoster;
 import dev.quarkos.villagerreroller.net.ServerRerollClient;
 import dev.quarkos.villagerreroller.odds.TradeOdds;
@@ -502,7 +501,7 @@ public final class TradeBrowserScreen extends PanelScreen {
     }
 
     private void reloadPicks() {
-        picked = ProfessionPicks.load(PickFiles.configFile()).snapshot();
+        picked = PickFiles.refresh().snapshot();
         pickIds = picksForJob().keySet().stream()
                 .sorted(Comparator.comparing((String id) -> !eligibility(id).canReroll())
                         .thenComparing(this::pickName).thenComparing(Comparator.naturalOrder())).toList();

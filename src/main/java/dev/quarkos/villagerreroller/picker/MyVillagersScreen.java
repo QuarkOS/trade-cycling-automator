@@ -5,7 +5,6 @@ import dev.quarkos.villagerreroller.VillagerReroller;
 import dev.quarkos.villagerreroller.client.AutomatorKeys;
 import dev.quarkos.villagerreroller.client.McBridge;
 import dev.quarkos.villagerreroller.config.PickFiles;
-import dev.quarkos.villagerreroller.config.ProfessionPicks;
 import dev.quarkos.villagerreroller.config.VillagerRoster;
 import dev.quarkos.villagerreroller.config.VillagerRosterFiles;
 import dev.quarkos.villagerreroller.picker.UiLayout.ChecklistSections;
@@ -88,6 +87,7 @@ public final class MyVillagersScreen extends PanelScreen {
 
     @Override
     protected void init() {
+        PickFiles.refresh();
         frame = UiLayout.frame(width, height, 424, 280);
         Rect inner = frame.inset(PADDING);
         Rect top = new Rect(inner.x(), inner.y(), inner.width(), BUTTON_HEIGHT);
@@ -190,7 +190,7 @@ public final class MyVillagersScreen extends PanelScreen {
 
         List<VillagerRoster.Entry> roster = roster();
         List<VillagerRoster.WantedCheck> checks = VillagerRoster.evaluateWanted(
-                ProfessionPicks.load(PickFiles.configFile()), roster, null);
+                PickFiles.picks(), roster, null);
         List<VillagerRoster.WantedCheck> needed = checks.stream()
                 .filter(check -> check.state() != VillagerRoster.WantedState.LOCKED_IN).toList();
         int librarians = professionCount(roster, true);

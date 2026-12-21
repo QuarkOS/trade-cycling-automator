@@ -239,7 +239,7 @@ public final class TradeHall {
     }
 
     private static int discoverNearby(Minecraft client, Villager source, int radius) {
-        var configured = ProfessionPicks.load(PickFiles.configFile()).snapshot();
+        var configured = PickFiles.refresh().snapshot();
         if (configured.isEmpty()) {
             return 0;
         }

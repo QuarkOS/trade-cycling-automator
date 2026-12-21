@@ -2,7 +2,6 @@ package dev.quarkos.villagerreroller.picker;
 
 import dev.quarkos.villagerreroller.client.McBridge;
 import dev.quarkos.villagerreroller.config.PickFiles;
-import dev.quarkos.villagerreroller.config.ProfessionPicks;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.trading.MerchantOffer;
@@ -30,12 +29,13 @@ public final class TradeSession {
         catalog = null;
         chosenMax = Map.of();
         proofAcceptAny = false;
+        PickFiles.invalidate();
     }
 
     static void rebuild(Level level, Villager villager) {
         String id = McBridge.professionId(villager);
         load(id, TradeCatalog.browse(level, Identifier.tryParse(id), villager),
-                ProfessionPicks.load(PickFiles.configFile()).picks(id));
+                PickFiles.refresh().picks(id));
     }
 
     static void load(String professionId, TradeCatalog.BrowserCatalog current, Map<String, Integer> saved) {
