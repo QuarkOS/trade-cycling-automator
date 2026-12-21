@@ -3,13 +3,16 @@ package dev.quarkos.villagerreroller.paper;
 import dev.quarkos.villagerreroller.net.RerollCodec;
 import dev.quarkos.villagerreroller.server.RerollRules;
 import org.bukkit.Bukkit;
+import org.bukkit.entity.HumanEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.MerchantInventory;
 import org.bukkit.inventory.MerchantRecipe;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -84,9 +87,9 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         }
         reply(player, request.nonce(), RerollCodec.Deny.OK);
         Bukkit.getScheduler().runTask(this, () -> {
-            if (player.isOnline() && villager.isValid()) {
+            if (canReopenMerchant(player, villager)) {
                 player.closeInventory();
-                player.openMerchant(villager, true);
+                player.openMerchant(villager, false);
             }
         });
         getLogger().info("villager_reroller rerolled villager " + villager.getEntityId() + " for " + player.getName());
@@ -99,18 +102,12 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         if (requirePermission() && !player.hasPermission(permission())) {
             return RerollCodec.Deny.PERMISSION;
         }
-        Villager.Profession profession = villager.getProfession();
-        if (profession == Villager.Profession.NONE || profession == Villager.Profession.NITWIT) {
+        if (!hasProfession(villager)) {
             return RerollCodec.Deny.NO_PROFESSION;
         }
-        if (!(player.getOpenInventory().getTopInventory() instanceof org.bukkit.inventory.MerchantInventory merchant)
-                || merchant.getMerchant() != villager) {
-            return RerollCodec.Deny.NOT_TRADING;
-        }
-        boolean same = player.getWorld().equals(villager.getWorld());
-        double distance = player.getLocation().distanceSquared(villager.getLocation());
-        if (RerollRules.tooFar(same, distance, maxDistance())) {
-            return RerollCodec.Deny.TOO_FAR;
+        RerollCodec.Deny tradingDeny = validateTradingAndProximity(player, villager);
+        if (tradingDeny != RerollCodec.Deny.OK) {
+            return tradingDeny;
         }
         boolean used = false;
         for (MerchantRecipe recipe : villager.getRecipes()) {
@@ -128,6 +125,41 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         }
         if (!RerollRules.canAfford(costKind(), costAmount(), countEmeralds(player), player.getTotalExperience())) {
             return RerollCodec.Deny.COST;
+        }
+        return RerollCodec.Deny.OK;
+    }
+
+    private boolean canReopenMerchant(Player player, Villager villager) {
+        return player.isOnline()
+                && villager.isValid()
+                && hasProfession(villager)
+                && validateTradingAndProximity(player, villager) == RerollCodec.Deny.OK;
+    }
+
+    private boolean hasProfession(Villager villager) {
+        Villager.Profession profession = villager.getProfession();
+        return profession != null
+                && profession != Villager.Profession.NONE
+                && profession != Villager.Profession.NITWIT;
+    }
+
+    private RerollCodec.Deny validateTradingAndProximity(Player player, Villager villager) {
+        InventoryView open = player.getOpenInventory();
+        if (open == null
+                || !(open.getTopInventory() instanceof MerchantInventory merchant)
+                || (merchant.getMerchant() != villager && !villager.equals(merchant.getMerchant()))) {
+            return RerollCodec.Deny.NOT_TRADING;
+        }
+        HumanEntity trader = villager.getTrader();
+        if (trader != null && trader != player && !player.equals(trader)) {
+            return RerollCodec.Deny.NOT_TRADING;
+        }
+        boolean same = player.getWorld() != null && player.getWorld().equals(villager.getWorld());
+        double distance = same
+                ? player.getLocation().distanceSquared(villager.getLocation())
+                : Double.POSITIVE_INFINITY;
+        if (RerollRules.tooFar(same, distance, maxDistance())) {
+            return RerollCodec.Deny.TOO_FAR;
         }
         return RerollCodec.Deny.OK;
     }
