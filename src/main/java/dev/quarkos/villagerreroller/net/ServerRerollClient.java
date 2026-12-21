@@ -71,6 +71,7 @@ public final class ServerRerollClient {
     }
 
     public static void onDisconnect() {
+        dev.quarkos.villagerreroller.picker.TradeCatalog.clearCache();
         generation++;
         helloGeneration = -1;
         if (running) {

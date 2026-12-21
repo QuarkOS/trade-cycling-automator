@@ -15,8 +15,11 @@ import net.minecraft.world.phys.AABB;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.IntFunction;
 
 /**
  * Reads the open trade screen into {@link VillagerRoster} and writes the config file.
@@ -114,10 +117,8 @@ public final class VillagerRosterClient {
         if (menu.getOffers().isEmpty()) {
             return List.of();
         }
-        List<TradeEntry> catalog = new ArrayList<>();
-        for (int tier = 1; tier <= Math.max(1, menu.getTraderLevel()); tier++) {
-            catalog.addAll(TradeCatalog.list(client.level, villager, tier));
-        }
+        List<TradeEntry> catalog = deduplicateCatalog(menu.getTraderLevel(),
+                tier -> TradeCatalog.list(client.level, villager, tier));
         List<VillagerRoster.LockedOffer> trades = new ArrayList<>();
         for (MerchantOffer offer : menu.getOffers()) {
             TradeEntry match = null;
@@ -130,6 +131,18 @@ public final class VillagerRosterClient {
             trades.add(locked(offer, match));
         }
         return List.copyOf(trades);
+    }
+
+    /** Merges unlocked tiers 1..traderLevel keeping the first appearance of each trade id. */
+    static List<TradeEntry> deduplicateCatalog(int traderLevel, IntFunction<List<TradeEntry>> tierCatalog) {
+        int maxTier = Math.max(1, traderLevel);
+        Map<String, TradeEntry> unique = new LinkedHashMap<>();
+        for (int tier = 1; tier <= maxTier; tier++) {
+            for (TradeEntry entry : tierCatalog.apply(tier)) {
+                unique.putIfAbsent(entry.id, entry);
+            }
+        }
+        return List.copyOf(unique.values());
     }
 
     /**
