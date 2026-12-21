@@ -5,7 +5,6 @@ package dev.quarkos.villagerreroller.net;
 import dev.quarkos.villagerreroller.server.RerollHost;
 import dev.quarkos.villagerreroller.server.ServerSettings;
 import net.minecraft.network.Connection;
-import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.fml.loading.FMLPaths;
@@ -34,9 +33,11 @@ public final class ForgeChannels {
     private static void registerLegacy() {
         LEGACY.registerMessage(0, byte[].class,
                 (msg, buf) -> buf.writeBytes(msg),
-                buf -> readAll(buf),
+                RerollIds::read,
                 (msg, ctx) -> {
-                    ctx.get().enqueueWork(() -> dispatch(msg, ctx.get().getDirection().getReceptionSide().isServer(), ctx.get().getSender()));
+                    if (msg.length > 0) {
+                        ctx.get().enqueueWork(() -> dispatch(msg, ctx.get().getDirection().getReceptionSide().isServer(), ctx.get().getSender()));
+                    }
                     ctx.get().setPacketHandled(true);
                 });
     }
@@ -52,9 +53,11 @@ public final class ForgeChannels {
                 .simpleChannel();
         MID.messageBuilder(byte[].class, 0)
                 .encoder((msg, buf) -> buf.writeBytes(msg))
-                .decoder(ForgeChannels::readAll)
+                .decoder(RerollIds::read)
                 .consumerNetworkThread((msg, ctx) -> {
-                    ctx.enqueueWork(() -> dispatch(msg, ctx.isServerSide(), ctx.getSender()));
+                    if (msg.length > 0) {
+                        ctx.enqueueWork(() -> dispatch(msg, ctx.isServerSide(), ctx.getSender()));
+                    }
                     ctx.setPacketHandled(true);
                 })
                 .add();
@@ -72,7 +75,10 @@ public final class ForgeChannels {
                 .play()
                 .bidirectional()
                 .add(RerollPayload.TYPE, RerollPayload.CODEC, (payload, ctx) -> {
-                    ctx.enqueueWork(() -> dispatch(payload.data(), ctx.isServerSide(), ctx.getSender()));
+                    byte[] data = payload.data();
+                    if (data.length > 0) {
+                        ctx.enqueueWork(() -> dispatch(data, ctx.isServerSide(), ctx.getSender()));
+                    }
                     ctx.setPacketHandled(true);
                 })
                 .build();
@@ -207,12 +213,6 @@ public final class ForgeChannels {
             type = type.getSuperclass();
         }
         return null;
-    }
-
-    private static byte[] readAll(FriendlyByteBuf buf) {
-        byte[] data = new byte[buf.readableBytes()];
-        buf.readBytes(data);
-        return data;
     }
 
     private static void dispatch(byte[] data, boolean serverSide, ServerPlayer sender) {
