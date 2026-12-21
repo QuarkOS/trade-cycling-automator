@@ -44,7 +44,7 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        lastTick.remove(event.getPlayer().getUniqueId());
+        pruneExpiredCooldowns(serverTick());
     }
 
     private void advertise(Player player) {
@@ -77,7 +77,7 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
             reply(player, request.nonce(), RerollCodec.Deny.COST);
             return;
         }
-        lastTick.put(player.getUniqueId(), worldTick(player));
+        lastTick.put(player.getUniqueId(), serverTick());
         if (!reroll(villager)) {
             reply(player, request.nonce(), RerollCodec.Deny.NO_PROFESSION);
             return;
@@ -123,7 +123,7 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
             return RerollCodec.Deny.LOCKED;
         }
         long last = lastTick.getOrDefault(player.getUniqueId(), -1L);
-        if (RerollRules.coolingDown(worldTick(player), last, cooldownTicks())) {
+        if (RerollRules.coolingDown(serverTick(), last, cooldownTicks())) {
             return RerollCodec.Deny.COOLDOWN;
         }
         if (!RerollRules.canAfford(costKind(), costAmount(), countEmeralds(player), player.getTotalExperience())) {
@@ -238,7 +238,19 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         return RerollCodec.costKind(getConfig().getString("cost", "free"));
     }
 
-    private long worldTick(Player player) {
-        return player.getWorld().getFullTime();
+    private void pruneExpiredCooldowns(long now) {
+        if (lastTick.isEmpty()) {
+            return;
+        }
+        int cooldown = cooldownTicks();
+        lastTick.entrySet().removeIf(entry -> !RerollRules.coolingDown(now, entry.getValue(), cooldown));
+    }
+
+    private long serverTick() {
+        return Integer.toUnsignedLong(Bukkit.getCurrentTick());
+    }
+
+    boolean hasCooldownEntry(UUID playerId) {
+        return lastTick.containsKey(playerId);
     }
 }
