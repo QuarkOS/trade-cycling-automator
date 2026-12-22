@@ -33,6 +33,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Runs the single-villager reroller once per queued villager.
@@ -239,6 +241,9 @@ public final class TradeHall {
     }
 
     private static int discoverNearby(Minecraft client, Villager source, int radius) {
+        if (radius <= 0) {
+            return 0;
+        }
         var configured = ProfessionPicks.load(PickFiles.configFile()).snapshot();
         if (configured.isEmpty()) {
             return 0;
@@ -257,31 +262,42 @@ public final class TradeHall {
             lockedRoster.add(entry.uuid());
         }
         List<HallDiscovery.Candidate> candidates = new ArrayList<>();
-        Map<UUID, Slot> eligible = new HashMap<>();
+        Map<UUID, Villager> villagersById = new HashMap<>();
         for (Villager villager : McBridge.nearby(client.level, Villager.class, source.getBoundingBox().inflate(radius))) {
             UUID id = villager.getUUID();
             String profession = McBridge.professionId(villager);
-            Map<String, Integer> picks = configured.get(profession);
-            boolean check = picks != null && !queued.contains(id) && !lockedRoster.contains(id.toString());
-            Slot slot = check ? discoverySlot(client, villager, picks) : null;
-            candidates.add(new HallDiscovery.Candidate(id, position(villager), profession, slot != null));
-            if (slot != null) {
-                eligible.put(id, slot);
+            boolean eligible = configured.containsKey(profession)
+                    && !queued.contains(id)
+                    && !lockedRoster.contains(id.toString())
+                    && canDiscover(client, villager);
+            if (!eligible) {
+                continue;
             }
+            candidates.add(new HallDiscovery.Candidate(id, position(villager), profession, true));
+            villagersById.putIfAbsent(id, villager);
         }
-        List<HallDiscovery.Candidate> nearest = HallDiscovery.select(center, radius, candidates,
-                configured.keySet(), queued, DISCOVERY_LIMIT);
-        for (HallDiscovery.Candidate candidate : nearest) {
-            addDiscovered(eligible.get(candidate.id()));
+        List<Slot> discovered = HallDiscovery.collect(center, radius, candidates,
+                configured.keySet(), queued, DISCOVERY_LIMIT, candidate -> {
+                    Villager villager = villagersById.get(candidate.id());
+                    Map<String, Integer> picks = configured.get(candidate.profession());
+                    return villager == null || picks == null ? null : discoverySlot(client, villager, picks);
+                });
+        for (Slot slot : discovered) {
+            addDiscovered(slot);
         }
-        return nearest.size();
+        return discovered.size();
+    }
+
+    private static boolean canDiscover(Minecraft client, Villager villager) {
+        return villager.isAlive()
+                && !villager.isBaby()
+                && !McBridge.unemployed(villager)
+                && !McBridge.nitwit(villager)
+                && !locked(villager)
+                && McBridge.withinEntity(client.player, villager);
     }
 
     private static Slot discoverySlot(Minecraft client, Villager villager, Map<String, Integer> picks) {
-        if (!villager.isAlive() || villager.isBaby() || McBridge.unemployed(villager) || McBridge.nitwit(villager)
-                || locked(villager) || !McBridge.withinEntity(client.player, villager)) {
-            return null;
-        }
         BlockPos job = JobSiteFinder.find(client, villager);
         if (job == null || !McBridge.withinBlock(client.player, job)) {
             return null;
@@ -407,32 +423,61 @@ public final class TradeHall {
         }
     }
 
+    record BlockerResult<V>(String blocker, V villager, BlockPos job) {
+        static <V> BlockerResult<V> blocked(String blocker) {
+            return new BlockerResult<>(blocker, null, null);
+        }
+    }
+
+    static <V> BlockerResult<V> evaluateBlocker(V villager,
+                                                Predicate<V> noProfession,
+                                                Predicate<V> isLocked,
+                                                Predicate<V> withinEntity,
+                                                Function<V, BlockPos> findJobSite,
+                                                Predicate<BlockPos> withinBlock) {
+        if (villager == null) {
+            return BlockerResult.blocked("villager_gone");
+        }
+        if (noProfession.test(villager)) {
+            return BlockerResult.blocked("no_profession");
+        }
+        if (isLocked.test(villager)) {
+            return BlockerResult.blocked("locked");
+        }
+        if (!withinEntity.test(villager)) {
+            return BlockerResult.blocked("out_of_reach");
+        }
+        BlockPos pos = findJobSite.apply(villager);
+        if (pos == null) {
+            return BlockerResult.blocked("no_job_site");
+        }
+        if (!withinBlock.test(pos)) {
+            return BlockerResult.blocked("out_of_reach");
+        }
+        return new BlockerResult<>(null, villager, pos);
+    }
+
+    private static BlockerResult<Villager> checkFocus(Minecraft client, int villagerId) {
+        if (client.player == null || client.level == null) {
+            return BlockerResult.blocked("villager_gone");
+        }
+        Player player = client.player;
+        return evaluateBlocker(
+                find(client, villagerId),
+                v -> McBridge.unemployed(v) || McBridge.nitwit(v),
+                TradeHall::locked,
+                v -> McBridge.withinEntity(player, v),
+                v -> JobSiteFinder.find(client, v),
+                pos -> McBridge.withinBlock(player, pos)
+        );
+    }
+
     /**
      * Why this villager would be skipped from the player's current position.
      * Null means the single-villager driver is allowed to try.
      */
     public static String blocker(Minecraft client, int villagerId) {
-        if (client.player == null || client.level == null) {
-            return "villager_gone";
-        }
-        Villager villager = find(client, villagerId);
-        if (villager == null) {
-            return "villager_gone";
-        }
-        if (McBridge.unemployed(villager) || McBridge.nitwit(villager)) {
-            return "no_profession";
-        }
-        if (locked(villager)) {
-            return "locked";
-        }
-        BlockPos pos = JobSiteFinder.find(client, villager);
-        if (pos == null) {
-            return "no_job_site";
-        }
-        if (!McBridge.withinBlock(client.player, pos) || !McBridge.withinEntity(client.player, villager)) {
-            return "out_of_reach";
-        }
-        return null;
+        return checkFocus(client, villagerId).blocker();
     }
 
     public static Component hudLine() {
@@ -521,20 +566,17 @@ public final class TradeHall {
             return;
         }
         Slot slot = SLOTS.get(index);
-        String blocked = slot.isIn(client.level) ? blocker(client, slot.villagerId) : "villager_gone";
-        if (blocked != null) {
-            mark(slot, skipOutcome(blocked), blocked);
-            LOGGER.info("Hall skipped villager {} ({})", slot.villagerId, blocked);
+        BlockerResult<Villager> check = slot.isIn(client.level)
+                ? checkFocus(client, slot.villagerId)
+                : BlockerResult.blocked("villager_gone");
+        if (check.blocker() != null) {
+            mark(slot, skipOutcome(check.blocker()), check.blocker());
+            LOGGER.info("Hall skipped villager {} ({})", slot.villagerId, check.blocker());
             beginPause();
             return;
         }
-        Villager villager = find(client, slot.villagerId);
-        BlockPos job = JobSiteFinder.find(client, villager);
-        if (job == null) {
-            mark(slot, Outcome.SKIPPED, "no_job_site");
-            beginPause();
-            return;
-        }
+        Villager villager = check.villager();
+        BlockPos job = check.job();
         focusPos = job;
         lookAt(player, Vec3.atCenterOf(job));
         waitTicks++;

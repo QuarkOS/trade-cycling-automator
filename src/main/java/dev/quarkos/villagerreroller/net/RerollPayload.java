@@ -21,11 +21,7 @@ public record RerollPayload(byte[] data) implements CustomPacketPayload {
 
     public static final StreamCodec<RegistryFriendlyByteBuf, RerollPayload> CODEC = StreamCodec.of(
             (buf, payload) -> buf.writeBytes(payload.data),
-            buf -> {
-                byte[] bytes = new byte[buf.readableBytes()];
-                buf.readBytes(bytes);
-                return new RerollPayload(bytes);
-            });
+            buf -> new RerollPayload(RerollIds.read(buf)));
 
     @Override
     public Type<? extends CustomPacketPayload> type() {

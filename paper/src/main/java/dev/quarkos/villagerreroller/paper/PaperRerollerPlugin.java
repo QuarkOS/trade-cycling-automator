@@ -9,7 +9,9 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.MerchantInventory;
 import org.bukkit.inventory.MerchantRecipe;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -25,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, Long> lastTick = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastDeniedTick = new ConcurrentHashMap<>();
 
     @Override
     public void onEnable() {
@@ -45,6 +48,7 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         pruneExpiredCooldowns(serverTick());
+        lastDeniedTick.remove(event.getPlayer().getUniqueId());
     }
 
     private void advertise(Player player) {
@@ -63,27 +67,49 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         if (!(decoded instanceof RerollCodec.Request request)) {
             return;
         }
-        if (!getConfig().getBoolean("enabled", true)) {
-            reply(player, request.nonce(), RerollCodec.Deny.DISABLED);
+        UUID playerId = player.getUniqueId();
+        long now = serverTick();
+        long lastDenied = lastDeniedTick.getOrDefault(playerId, -1L);
+        if (RerollRules.coolingDown(now, lastDenied, 1)) {
             return;
         }
-        Villager villager = villager(player, request.entityId());
-        RerollCodec.Deny deny = validate(player, villager);
+        if (!getConfig().getBoolean("enabled", true)) {
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.DISABLED);
+            return;
+        }
+        if (requirePermission() && !player.hasPermission(permission())) {
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.PERMISSION);
+            return;
+        }
+        InventoryView openInventory = player.getOpenInventory();
+        if (openInventory == null || !(openInventory.getTopInventory() instanceof MerchantInventory merchant)) {
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.NOT_TRADING);
+            return;
+        }
+        if (!(merchant.getMerchant() instanceof Villager villager) || !villager.isValid()) {
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.NOT_VILLAGER);
+            return;
+        }
+        if (villager.getEntityId() != request.entityId()) {
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.NOT_TRADING);
+            return;
+        }
+        RerollCodec.Deny deny = validate(player, villager, now);
         if (deny != RerollCodec.Deny.OK) {
-            reply(player, request.nonce(), deny);
+            deny(player, playerId, now, request.nonce(), deny);
             return;
         }
         if (!charge(player)) {
-            reply(player, request.nonce(), RerollCodec.Deny.COST);
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.COST);
             return;
         }
-        lastTick.put(player.getUniqueId(), serverTick());
+        lastTick.put(playerId, now);
         if (!reroll(villager)) {
-            reply(player, request.nonce(), RerollCodec.Deny.NO_PROFESSION);
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.NO_PROFESSION);
             return;
         }
         reply(player, request.nonce(), RerollCodec.Deny.OK);
-        Bukkit.getScheduler().runTask(this, () -> {
+        getServer().getScheduler().runTask(this, () -> {
             if (player.isOnline() && villager.isValid()) {
                 player.closeInventory();
                 player.openMerchant(villager, true);
@@ -92,23 +118,17 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         getLogger().info("villager_reroller rerolled villager " + villager.getEntityId() + " for " + player.getName());
     }
 
-    private RerollCodec.Deny validate(Player player, Villager villager) {
-        if (villager == null) {
-            return RerollCodec.Deny.NOT_VILLAGER;
-        }
-        if (requirePermission() && !player.hasPermission(permission())) {
-            return RerollCodec.Deny.PERMISSION;
+    private RerollCodec.Deny validate(Player player, Villager villager, long now) {
+        long last = lastTick.getOrDefault(player.getUniqueId(), -1L);
+        if (RerollRules.coolingDown(now, last, cooldownTicks())) {
+            return RerollCodec.Deny.COOLDOWN;
         }
         Villager.Profession profession = villager.getProfession();
         if (profession == Villager.Profession.NONE || profession == Villager.Profession.NITWIT) {
             return RerollCodec.Deny.NO_PROFESSION;
         }
-        if (!(player.getOpenInventory().getTopInventory() instanceof org.bukkit.inventory.MerchantInventory merchant)
-                || merchant.getMerchant() != villager) {
-            return RerollCodec.Deny.NOT_TRADING;
-        }
         boolean same = player.getWorld().equals(villager.getWorld());
-        double distance = player.getLocation().distanceSquared(villager.getLocation());
+        double distance = same ? player.getLocation().distanceSquared(villager.getLocation()) : Double.POSITIVE_INFINITY;
         if (RerollRules.tooFar(same, distance, maxDistance())) {
             return RerollCodec.Deny.TOO_FAR;
         }
@@ -121,10 +141,6 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         }
         if (RerollRules.locked(freshOnly(), villager.getVillagerLevel(), villager.getVillagerExperience(), used)) {
             return RerollCodec.Deny.LOCKED;
-        }
-        long last = lastTick.getOrDefault(player.getUniqueId(), -1L);
-        if (RerollRules.coolingDown(serverTick(), last, cooldownTicks())) {
-            return RerollCodec.Deny.COOLDOWN;
         }
         if (!RerollRules.canAfford(costKind(), costAmount(), countEmeralds(player), player.getTotalExperience())) {
             return RerollCodec.Deny.COST;
@@ -152,13 +168,9 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         return true;
     }
 
-    private Villager villager(Player player, int entityId) {
-        for (org.bukkit.entity.Entity entity : player.getWorld().getEntities()) {
-            if (entity.getEntityId() == entityId && entity instanceof Villager villager && villager.isValid()) {
-                return villager;
-            }
-        }
-        return null;
+    private void deny(Player player, UUID playerId, long now, int nonce, RerollCodec.Deny deny) {
+        lastDeniedTick.put(playerId, now);
+        reply(player, nonce, deny);
     }
 
     private boolean charge(Player player) {

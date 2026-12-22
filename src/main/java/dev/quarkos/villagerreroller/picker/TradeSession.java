@@ -26,6 +26,7 @@ public final class TradeSession {
 
     /** Drops the in-memory session while leaving saved picks on disk. */
     public static void simulateClientRestart() {
+        TradeCatalog.clearCache();
         profession = "";
         catalog = null;
         chosenMax = Map.of();
