@@ -1,7 +1,6 @@
 package dev.quarkos.villagerreroller.picker;
 
 import dev.quarkos.villagerreroller.config.PickFiles;
-import dev.quarkos.villagerreroller.config.ProfessionPicks;
 import dev.quarkos.villagerreroller.config.VillagerRoster;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -30,7 +29,7 @@ final class HallTrades {
 
     List<Tile> tiles(Minecraft client) {
         Map<Key, TileData> tiles = new LinkedHashMap<>();
-        ProfessionPicks.load(PickFiles.configFile()).snapshot().forEach((profession, picks) ->
+        PickFiles.refresh().snapshot().forEach((profession, picks) ->
                 picks.forEach((tradeId, ceiling) -> tiles.computeIfAbsent(new Key(profession, tradeId), TileData::new)
                         .wantedMax = ceiling));
 

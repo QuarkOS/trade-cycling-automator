@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Emerald ceilings the player chose, kept per profession.
@@ -24,11 +25,13 @@ import java.util.Set;
 public final class ProfessionPicks {
     static final int VERSION = 1;
     private static final Logger LOGGER = LoggerFactory.getLogger("villager_reroller");
+    private static final AtomicLong LOAD_COUNT = new AtomicLong();
 
     private final Map<String, Map<String, Integer>> professions = new LinkedHashMap<>();
     private boolean readable = true;
 
     public static ProfessionPicks load(Path path) {
+        LOAD_COUNT.incrementAndGet();
         ProfessionPicks picks = new ProfessionPicks();
         if (path == null || !Files.isRegularFile(path)) {
             return picks;
@@ -93,6 +96,23 @@ public final class ProfessionPicks {
 
     public boolean readable() {
         return readable;
+    }
+
+    public ProfessionPicks copy() {
+        ProfessionPicks clone = new ProfessionPicks();
+        clone.readable = readable;
+        for (Map.Entry<String, Map<String, Integer>> entry : professions.entrySet()) {
+            clone.professions.put(entry.getKey(), new LinkedHashMap<>(entry.getValue()));
+        }
+        return clone;
+    }
+
+    static long loadCount() {
+        return LOAD_COUNT.get();
+    }
+
+    static void resetLoadCount() {
+        LOAD_COUNT.set(0L);
     }
 
     public Map<String, Map<String, Integer>> snapshot() {
@@ -161,6 +181,7 @@ public final class ProfessionPicks {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
             }
+            PickFiles.onSaved(path, this);
             return true;
         } catch (IOException e) {
             LOGGER.error("Could not save {}", path, e);

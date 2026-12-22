@@ -244,7 +244,7 @@ public final class TradeHall {
         if (radius <= 0) {
             return 0;
         }
-        var configured = ProfessionPicks.load(PickFiles.configFile()).snapshot();
+        var configured = PickFiles.refresh().snapshot();
         if (configured.isEmpty()) {
             return 0;
         }

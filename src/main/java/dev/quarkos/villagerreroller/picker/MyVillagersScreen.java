@@ -21,10 +21,6 @@ import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 //?}
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -71,8 +67,7 @@ public final class MyVillagersScreen extends PanelScreen {
     private VillagerRoster cachedRosterInstance;
     private String cachedWorldKey;
     private long cachedRosterVersion = -1L;
-    private Path cachedPicksFile;
-    private FileTime cachedPicksModified;
+    private ProfessionPicks cachedPicks;
     private List<VillagerRoster.Entry> cachedRoster = List.of();
     private List<VillagerRoster.WantedCheck> cachedChecks = List.of();
     private Map<String, Map<String, VillagerRoster.WantedCheck>> cachedCheckIndex = Map.of();
@@ -110,6 +105,7 @@ public final class MyVillagersScreen extends PanelScreen {
 
     @Override
     protected void init() {
+        PickFiles.refresh();
         frame = UiLayout.frame(width, height, 424, 280);
         Rect inner = frame.inset(PADDING);
         Rect top = new Rect(inner.x(), inner.y(), inner.width(), BUTTON_HEIGHT);
@@ -448,27 +444,23 @@ public final class MyVillagersScreen extends PanelScreen {
         VillagerRoster currentRoster = this.minecraft == null ? null : VillagerRosterClient.roster();
         String currentWorld = this.minecraft == null ? null : VillagerRosterClient.currentWorldKey(this.minecraft);
         long currentVersion = currentRoster == null ? -1L : currentRoster.version();
-        Path currentPicksFile = PickFiles.configFile();
-        FileTime currentPicksModified = picksModifiedTime(currentPicksFile);
+        ProfessionPicks currentPicks = PickFiles.picks();
 
         if (evaluationValid
                 && cachedRosterInstance == currentRoster
                 && Objects.equals(cachedWorldKey, currentWorld)
                 && cachedRosterVersion == currentVersion
-                && Objects.equals(cachedPicksFile, currentPicksFile)
-                && Objects.equals(cachedPicksModified, currentPicksModified)) {
+                && cachedPicks == currentPicks) {
             return;
         }
 
         cachedRosterInstance = currentRoster;
         cachedWorldKey = currentWorld;
         cachedRosterVersion = currentVersion;
-        cachedPicksFile = currentPicksFile;
-        cachedPicksModified = currentPicksModified;
+        cachedPicks = currentPicks;
 
         cachedRoster = currentRoster == null ? List.of() : currentRoster.entries(currentWorld);
-        cachedChecks = VillagerRoster.evaluateWanted(
-                ProfessionPicks.load(currentPicksFile), cachedRoster, null);
+        cachedChecks = VillagerRoster.evaluateWanted(currentPicks, cachedRoster, null);
         cachedCheckIndex = indexChecks(cachedChecks);
         List<VillagerRoster.WantedCheck> needed = new ArrayList<>();
         for (VillagerRoster.WantedCheck check : cachedChecks) {
@@ -497,17 +489,6 @@ public final class MyVillagersScreen extends PanelScreen {
             filteredValid = true;
         }
         return cachedRows;
-    }
-
-    private static FileTime picksModifiedTime(Path path) {
-        if (path == null) {
-            return null;
-        }
-        try {
-            return Files.isRegularFile(path) ? Files.getLastModifiedTime(path) : null;
-        } catch (IOException e) {
-            return null;
-        }
     }
 
     private List<Indexed> filtered(List<VillagerRoster.Entry> roster,
