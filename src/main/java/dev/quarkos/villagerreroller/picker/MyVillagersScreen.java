@@ -21,9 +21,16 @@ import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 //?}
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 
 import static dev.quarkos.villagerreroller.picker.UiTheme.MUTED;
 import static dev.quarkos.villagerreroller.picker.UiTheme.TEXT;
@@ -60,6 +67,21 @@ public final class MyVillagersScreen extends PanelScreen {
     private int wantedCount;
     private int wantedVisible;
     private List<Component> hover = List.of();
+    private boolean evaluationValid;
+    private VillagerRoster cachedRosterInstance;
+    private String cachedWorldKey;
+    private long cachedRosterVersion = -1L;
+    private Path cachedPicksFile;
+    private FileTime cachedPicksModified;
+    private List<VillagerRoster.Entry> cachedRoster = List.of();
+    private List<VillagerRoster.WantedCheck> cachedChecks = List.of();
+    private Map<String, Map<String, VillagerRoster.WantedCheck>> cachedCheckIndex = Map.of();
+    private List<VillagerRoster.WantedCheck> cachedNeeded = List.of();
+    private int[] cachedCounts = new int[Filter.values().length];
+    private boolean filteredValid;
+    private Filter cachedFilter;
+    private String cachedQuery;
+    private List<Indexed> cachedRows = List.of();
 
     public MyVillagersScreen(Screen parent) {
         super(message("checklist.title"));
@@ -188,13 +210,12 @@ public final class MyVillagersScreen extends PanelScreen {
         }
         hallButton.setMessage(message("button.hall_queue", TradeHall.size()));
 
-        List<VillagerRoster.Entry> roster = roster();
-        List<VillagerRoster.WantedCheck> checks = VillagerRoster.evaluateWanted(
-                ProfessionPicks.load(PickFiles.configFile()), roster, null);
-        List<VillagerRoster.WantedCheck> needed = checks.stream()
-                .filter(check -> check.state() != VillagerRoster.WantedState.LOCKED_IN).toList();
-        int librarians = professionCount(roster, true);
-        int[] counts = {roster.size(), neededVillagers(roster, checks), librarians, roster.size() - librarians};
+        ensureChecklistCache();
+        List<VillagerRoster.Entry> roster = cachedRoster;
+        List<VillagerRoster.WantedCheck> checks = cachedChecks;
+        Map<String, Map<String, VillagerRoster.WantedCheck>> checkIndex = cachedCheckIndex;
+        List<VillagerRoster.WantedCheck> needed = cachedNeeded;
+        int[] counts = cachedCounts;
         for (Filter value : Filter.values()) {
             Button button = filterButtons.get(value.ordinal());
             button.setMessage(message("checklist.filter." + value.key, counts[value.ordinal()]));
@@ -208,8 +229,8 @@ public final class MyVillagersScreen extends PanelScreen {
         }
         ChecklistSections sections = ChecklistSections.place(body, needed.size());
         paintWanted(canvas, sections.wanted(), needed, checks.size(), mouseX, mouseY);
-        List<Indexed> rows = filtered(roster, checks);
-        paintVillagers(canvas, sections.villagers(), roster.size(), rows, checks, mouseX, mouseY);
+        List<Indexed> rows = ensureFilteredRows();
+        paintVillagers(canvas, sections.villagers(), roster.size(), rows, checkIndex, mouseX, mouseY);
         if (!rows.isEmpty()) {
             Rect range = footer.column(1, 3);
             GuiDraw.label(canvas, message("ui.showing", villagersBar.offset() + 1,
@@ -262,7 +283,7 @@ public final class MyVillagersScreen extends PanelScreen {
     }
 
     private void paintVillagers(GuiDraw.Canvas canvas, Rect section, int total, List<Indexed> rows,
-                                List<VillagerRoster.WantedCheck> checks, int mouseX, int mouseY) {
+                                Map<String, Map<String, VillagerRoster.WantedCheck>> checkIndex, int mouseX, int mouseY) {
         Rect title = new Rect(section.x(), section.y(), section.width(), LINE_HEIGHT);
         GuiDraw.label(canvas, message("checklist.locked_count", total), title, TEXT, mouseX, mouseY);
         villagersWell = sectionWell(section);
@@ -277,19 +298,20 @@ public final class MyVillagersScreen extends PanelScreen {
         }
         for (int i = 0; i < villagersVisible && villagersBar.offset() + i < villagersCount; i++) {
             int index = villagersBar.offset() + i;
-            paintVillager(canvas, listRow(villagersWell, ROW_HEIGHT, i), rows.get(index), i, checks, mouseX, mouseY);
+            paintVillager(canvas, listRow(villagersWell, ROW_HEIGHT, i), rows.get(index), i, checkIndex, mouseX, mouseY);
         }
         GuiDraw.scrollbar(canvas, track(villagersWell), villagersBar, villagersCount, villagersVisible);
     }
 
     private void paintVillager(GuiDraw.Canvas canvas, Rect row, Indexed indexed, int visible,
-                               List<VillagerRoster.WantedCheck> checks, int mouseX, int mouseY) {
+                               Map<String, Map<String, VillagerRoster.WantedCheck>> checkIndex, int mouseX, int mouseY) {
         VillagerRoster.Entry villager = indexed.entry;
         List<Component> trades = new ArrayList<>();
         List<UiStatus> states = new ArrayList<>();
         UiStatus tone = UiStatus.IDLE;
+        Map<String, VillagerRoster.WantedCheck> byTrade = villager.profession() == null ? null : checkIndex.get(villager.profession());
         for (VillagerRoster.LockedOffer offer : villager.trades()) {
-            VillagerRoster.WantedCheck check = find(checks, villager.profession(), offer.tradeId());
+            VillagerRoster.WantedCheck check = byTrade == null || offer.tradeId() == null ? null : byTrade.get(offer.tradeId());
             UiStatus state = check == null || check.bestVillagerIndex() != indexed.index ? UiStatus.IDLE
                     : check.state() == VillagerRoster.WantedState.LOCKED_IN ? UiStatus.READY
                     : check.state() == VillagerRoster.WantedState.OVER_CAP ? UiStatus.RUNNING : UiStatus.IDLE;
@@ -422,14 +444,74 @@ public final class MyVillagersScreen extends PanelScreen {
         return new ItemStack(Items.EMERALD);
     }
 
-    private List<VillagerRoster.Entry> roster() {
-        if (this.minecraft == null) {
-            return List.of();
+    private void ensureChecklistCache() {
+        VillagerRoster currentRoster = this.minecraft == null ? null : VillagerRosterClient.roster();
+        String currentWorld = this.minecraft == null ? null : VillagerRosterClient.currentWorldKey(this.minecraft);
+        long currentVersion = currentRoster == null ? -1L : currentRoster.version();
+        Path currentPicksFile = PickFiles.configFile();
+        FileTime currentPicksModified = picksModifiedTime(currentPicksFile);
+
+        if (evaluationValid
+                && cachedRosterInstance == currentRoster
+                && Objects.equals(cachedWorldKey, currentWorld)
+                && cachedRosterVersion == currentVersion
+                && Objects.equals(cachedPicksFile, currentPicksFile)
+                && Objects.equals(cachedPicksModified, currentPicksModified)) {
+            return;
         }
-        return VillagerRosterClient.roster().entries(VillagerRosterClient.currentWorldKey(this.minecraft));
+
+        cachedRosterInstance = currentRoster;
+        cachedWorldKey = currentWorld;
+        cachedRosterVersion = currentVersion;
+        cachedPicksFile = currentPicksFile;
+        cachedPicksModified = currentPicksModified;
+
+        cachedRoster = currentRoster == null ? List.of() : currentRoster.entries(currentWorld);
+        cachedChecks = VillagerRoster.evaluateWanted(
+                ProfessionPicks.load(currentPicksFile), cachedRoster, null);
+        cachedCheckIndex = indexChecks(cachedChecks);
+        List<VillagerRoster.WantedCheck> needed = new ArrayList<>();
+        for (VillagerRoster.WantedCheck check : cachedChecks) {
+            if (check.state() != VillagerRoster.WantedState.LOCKED_IN) {
+                needed.add(check);
+            }
+        }
+        cachedNeeded = needed;
+        int librarians = professionCount(cachedRoster, true);
+        cachedCounts = new int[]{
+                cachedRoster.size(),
+                neededVillagers(cachedRoster, cachedCheckIndex),
+                librarians,
+                cachedRoster.size() - librarians
+        };
+        evaluationValid = true;
+        filteredValid = false;
     }
 
-    private List<Indexed> filtered(List<VillagerRoster.Entry> roster, List<VillagerRoster.WantedCheck> checks) {
+    private List<Indexed> ensureFilteredRows() {
+        String currentQuery = query == null ? "" : query;
+        if (!filteredValid || cachedFilter != filter || !Objects.equals(cachedQuery, currentQuery)) {
+            cachedFilter = filter;
+            cachedQuery = currentQuery;
+            cachedRows = filtered(cachedRoster, cachedCheckIndex);
+            filteredValid = true;
+        }
+        return cachedRows;
+    }
+
+    private static FileTime picksModifiedTime(Path path) {
+        if (path == null) {
+            return null;
+        }
+        try {
+            return Files.isRegularFile(path) ? Files.getLastModifiedTime(path) : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private List<Indexed> filtered(List<VillagerRoster.Entry> roster,
+                                   Map<String, Map<String, VillagerRoster.WantedCheck>> checkIndex) {
         List<Indexed> rows = new ArrayList<>();
         String needle = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         int index = 1;
@@ -442,7 +524,7 @@ public final class MyVillagersScreen extends PanelScreen {
                 index++;
                 continue;
             }
-            if (filter == Filter.NEEDED && !isOverCap(entry, checks, index)) {
+            if (filter == Filter.NEEDED && !isOverCap(entry, checkIndex, index)) {
                 index++;
                 continue;
             }
@@ -477,11 +559,12 @@ public final class MyVillagersScreen extends PanelScreen {
         return false;
     }
 
-    private int neededVillagers(List<VillagerRoster.Entry> roster, List<VillagerRoster.WantedCheck> checks) {
+    private int neededVillagers(List<VillagerRoster.Entry> roster,
+                                Map<String, Map<String, VillagerRoster.WantedCheck>> checkIndex) {
         int count = 0;
         int index = 1;
         for (VillagerRoster.Entry entry : roster) {
-            if (isOverCap(entry, checks, index)) {
+            if (isOverCap(entry, checkIndex, index)) {
                 count++;
             }
             index++;
@@ -503,23 +586,41 @@ public final class MyVillagersScreen extends PanelScreen {
         return profession != null && profession.endsWith("librarian");
     }
 
-    private static boolean isOverCap(VillagerRoster.Entry entry, List<VillagerRoster.WantedCheck> checks, int index) {
+    static Map<String, Map<String, VillagerRoster.WantedCheck>> indexChecks(List<VillagerRoster.WantedCheck> checks) {
+        if (checks == null || checks.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Map<String, VillagerRoster.WantedCheck>> index = new HashMap<>();
+        for (VillagerRoster.WantedCheck check : checks) {
+            if (check == null || check.profession() == null || check.tradeId() == null) {
+                continue;
+            }
+            index.computeIfAbsent(check.profession(), key -> new HashMap<>())
+                    .putIfAbsent(check.tradeId(), check);
+        }
+        return index;
+    }
+
+    private static boolean isOverCap(VillagerRoster.Entry entry,
+                                     Map<String, Map<String, VillagerRoster.WantedCheck>> checkIndex,
+                                     int index) {
+        if (entry == null || entry.trades() == null || entry.profession() == null) {
+            return false;
+        }
+        Map<String, VillagerRoster.WantedCheck> byTrade = checkIndex.get(entry.profession());
+        if (byTrade == null) {
+            return false;
+        }
         for (VillagerRoster.LockedOffer offer : entry.trades()) {
-            VillagerRoster.WantedCheck check = find(checks, entry.profession(), offer.tradeId());
+            if (offer == null || offer.tradeId() == null) {
+                continue;
+            }
+            VillagerRoster.WantedCheck check = byTrade.get(offer.tradeId());
             if (check != null && check.state() == VillagerRoster.WantedState.OVER_CAP && check.bestVillagerIndex() == index) {
                 return true;
             }
         }
         return false;
-    }
-
-    private static VillagerRoster.WantedCheck find(List<VillagerRoster.WantedCheck> checks, String profession, String tradeId) {
-        for (VillagerRoster.WantedCheck check : checks) {
-            if (check.profession().equals(profession) && check.tradeId().equals(tradeId)) {
-                return check;
-            }
-        }
-        return null;
     }
 
     private static String professionName(String id) {

@@ -14,9 +14,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
@@ -32,6 +32,7 @@ public final class VillagerRoster {
 
     private final Map<String, List<Entry>> worlds = new LinkedHashMap<>();
     private boolean readable = true;
+    private long version;
 
     public enum WantedState {
         LOCKED_IN,
@@ -139,6 +140,10 @@ public final class VillagerRoster {
         return readable;
     }
 
+    public long version() {
+        return version;
+    }
+
     public List<Entry> entries(String worldKey) {
         List<Entry> found = worlds.get(worldKey);
         if (found == null) {
@@ -175,10 +180,12 @@ public final class VillagerRoster {
                         previous.updatedAt,
                         entry.trades
                 ));
+                version++;
                 return;
             }
         }
         list.add(entry);
+        version++;
     }
 
     public boolean remove(String worldKey, String uuid) {
@@ -189,6 +196,9 @@ public final class VillagerRoster {
         boolean removed = list.removeIf(entry -> uuid.equals(entry.uuid));
         if (list.isEmpty()) {
             worlds.remove(worldKey);
+        }
+        if (removed) {
+            version++;
         }
         return removed;
     }
@@ -207,7 +217,9 @@ public final class VillagerRoster {
     }
 
     public void clearWorld(String worldKey) {
-        worlds.remove(worldKey);
+        if (worlds.remove(worldKey) != null) {
+            version++;
+        }
     }
 
     public boolean save(Path path) {
@@ -242,80 +254,147 @@ public final class VillagerRoster {
         }
     }
 
+    private static final class BestOffer {
+        int bestCost = Integer.MAX_VALUE;
+        int bestIndex;
+        boolean pays = true;
+    }
+
     public static List<WantedCheck> evaluateWanted(ProfessionPicks picks, List<Entry> entries, Function<String, String> tradeNameLookup) {
         List<WantedCheck> checks = new ArrayList<>();
         if (picks == null) {
             return checks;
         }
-        List<Entry> roster = entries == null ? List.of() : entries;
-        for (Map.Entry<String, Map<String, Integer>> profession : picks.snapshot().entrySet()) {
-            for (Map.Entry<String, Integer> trade : profession.getValue().entrySet()) {
-                int target = trade.getValue();
-                if (target <= 0) {
+        Map<String, Map<String, Integer>> wantedByProfession = picks.professionsView();
+        if (wantedByProfession.isEmpty()) {
+            return checks;
+        }
+        Map<String, Map<String, BestOffer>> offerIndex = indexOffers(entries);
+        for (Map.Entry<String, Map<String, Integer>> profession : wantedByProfession.entrySet()) {
+            Map<String, Integer> trades = profession.getValue();
+            if (trades == null || trades.isEmpty()) {
+                continue;
+            }
+            Map<String, BestOffer> byTrade = offerIndex.get(profession.getKey());
+            for (Map.Entry<String, Integer> trade : trades.entrySet()) {
+                Integer targetValue = trade.getValue();
+                if (targetValue == null || targetValue <= 0) {
                     continue;
                 }
-                String name = tradeNameLookup == null ? null : tradeNameLookup.apply(trade.getKey());
+                int target = targetValue;
+                String tradeId = trade.getKey();
+                String name = tradeNameLookup == null ? null : tradeNameLookup.apply(tradeId);
                 if (name == null || name.isBlank()) {
-                    name = prettyTrade(trade.getKey());
+                    name = prettyTrade(tradeId);
                 }
-                int bestCost = Integer.MAX_VALUE;
-                int bestIndex = 0;
-                boolean pays = true;
-                int index = 1;
-                for (Entry entry : roster) {
-                    if (!profession.getKey().equals(entry.profession)) {
-                        index++;
-                        continue;
-                    }
-                    for (LockedOffer offer : entry.trades) {
-                        if (!trade.getKey().equals(offer.tradeId)) {
-                            continue;
-                        }
-                        int cost = offer.effectiveCost > 0 ? offer.effectiveCost : offer.emeraldCost;
-                        if (!offer.paysEmeralds) {
-                            pays = false;
-                            bestCost = cost;
-                            bestIndex = index;
-                        } else if (cost < bestCost) {
-                            bestCost = cost;
-                            bestIndex = index;
-                        }
-                    }
-                    index++;
-                }
+                BestOffer best = byTrade == null ? null : byTrade.get(tradeId);
+                int bestCost;
+                int bestIndex;
                 WantedState state;
-                if (bestIndex == 0) {
+                if (best == null || best.bestIndex == 0) {
                     state = WantedState.MISSING;
                     bestCost = 0;
-                } else if (pays && target != Integer.MAX_VALUE && bestCost > target) {
-                    state = WantedState.OVER_CAP;
+                    bestIndex = 0;
                 } else {
-                    state = WantedState.LOCKED_IN;
+                    bestCost = best.bestCost;
+                    bestIndex = best.bestIndex;
+                    if (best.pays && target != Integer.MAX_VALUE && bestCost > target) {
+                        state = WantedState.OVER_CAP;
+                    } else {
+                        state = WantedState.LOCKED_IN;
+                    }
                 }
-                checks.add(new WantedCheck(profession.getKey(), trade.getKey(), name, target, state, bestCost, bestIndex));
+                checks.add(new WantedCheck(profession.getKey(), tradeId, name, target, state, bestCost, bestIndex));
             }
         }
         return checks;
+    }
+
+    private static Map<String, Map<String, BestOffer>> indexOffers(List<Entry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Map<String, BestOffer>> indexByProfession = new HashMap<>();
+        int index = 1;
+        for (Entry entry : entries) {
+            if (entry == null || entry.profession == null || entry.trades == null) {
+                index++;
+                continue;
+            }
+            Map<String, BestOffer> byTrade = indexByProfession.computeIfAbsent(entry.profession, key -> new HashMap<>());
+            for (LockedOffer offer : entry.trades) {
+                if (offer == null || offer.tradeId == null) {
+                    continue;
+                }
+                int cost = offer.effectiveCost > 0 ? offer.effectiveCost : offer.emeraldCost;
+                BestOffer best = byTrade.computeIfAbsent(offer.tradeId, key -> new BestOffer());
+                if (!offer.paysEmeralds) {
+                    best.pays = false;
+                    best.bestCost = cost;
+                    best.bestIndex = index;
+                } else if (cost < best.bestCost) {
+                    best.bestCost = cost;
+                    best.bestIndex = index;
+                }
+            }
+            index++;
+        }
+        return indexByProfession;
     }
 
     public static String prettyTrade(String tradeId) {
         if (tradeId == null || tradeId.isEmpty()) {
             return "";
         }
-        String[] parts = tradeId.split(":");
-        if (parts.length >= 4 && "enchant".equals(parts[0])) {
-            int level = number(parts[parts.length - 1]);
-            String path = parts[parts.length - 2];
-            return words(path) + (level > 0 ? " " + roman(level) : "");
+        int end = tradeId.length();
+        while (end > 0 && tradeId.charAt(end - 1) == ':') {
+            end--;
         }
-        if (parts.length >= 2) {
-            String path = parts[1].contains("/") ? parts[1] : parts.length >= 3 && parts[1].equals("minecraft") ? parts[2] : parts[1];
-            if ("minecraft".equals(parts[1]) && parts.length >= 3) {
-                path = parts[2];
+        if (end == 0) {
+            return words(tradeId, 0, tradeId.length());
+        }
+        int c1 = indexOfColon(tradeId, 0, end);
+        if (c1 < 0) {
+            return words(tradeId, 0, tradeId.length());
+        }
+        if (c1 == 7 && tradeId.regionMatches(0, "enchant", 0, 7)) {
+            int parts = 2;
+            int prevColon = c1;
+            int lastColon = c1;
+            int next = indexOfColon(tradeId, c1 + 1, end);
+            while (next >= 0) {
+                parts++;
+                prevColon = lastColon;
+                lastColon = next;
+                next = indexOfColon(tradeId, next + 1, end);
             }
-            return words(path);
+            if (parts >= 4) {
+                int level = number(tradeId, lastColon + 1, end);
+                StringBuilder builder = new StringBuilder(lastColon - prevColon + 8);
+                appendWords(builder, tradeId, prevColon + 1, lastColon);
+                if (level > 0) {
+                    builder.append(' ').append(roman(level));
+                }
+                return builder.toString();
+            }
         }
-        return words(tradeId);
+        int c2 = indexOfColon(tradeId, c1 + 1, end);
+        int p1Start = c1 + 1;
+        int p1End = c2 < 0 ? end : c2;
+        if (c2 >= 0 && p1End - p1Start == 9 && tradeId.regionMatches(p1Start, "minecraft", 0, 9)) {
+            int c3 = indexOfColon(tradeId, c2 + 1, end);
+            return words(tradeId, c2 + 1, c3 < 0 ? end : c3);
+        }
+        return words(tradeId, p1Start, p1End);
+    }
+
+    private static int indexOfColon(String text, int start, int end) {
+        for (int i = start; i < end; i++) {
+            if (text.charAt(i) == ':') {
+                return i;
+            }
+        }
+        return -1;
     }
 
     public static String roman(int level) {
@@ -335,31 +414,46 @@ public final class VillagerRoster {
         };
     }
 
-    private static String words(String path) {
-        String[] bits = path.replace('-', '_').split("_");
-        StringBuilder builder = new StringBuilder();
-        for (String bit : bits) {
-            if (bit.isEmpty()) {
-                continue;
-            }
-            if (builder.length() > 0) {
-                builder.append(' ');
-            }
-            if ("of".equals(bit) || "the".equals(bit)) {
-                builder.append(bit);
-            } else {
-                builder.append(Character.toUpperCase(bit.charAt(0)));
-                if (bit.length() > 1) {
-                    builder.append(bit.substring(1).toLowerCase(Locale.ROOT));
-                }
-            }
-        }
+    private static String words(String path, int start, int end) {
+        StringBuilder builder = new StringBuilder(end - start);
+        appendWords(builder, path, start, end);
         return builder.toString();
     }
 
-    private static int number(String text) {
+    private static void appendWords(StringBuilder builder, String path, int start, int end) {
+        int i = start;
+        while (i < end) {
+            while (i < end && (path.charAt(i) == '_' || path.charAt(i) == '-')) {
+                i++;
+            }
+            if (i >= end) {
+                break;
+            }
+            int tokenStart = i;
+            while (i < end && path.charAt(i) != '_' && path.charAt(i) != '-') {
+                i++;
+            }
+            int tokenEnd = i;
+            int len = tokenEnd - tokenStart;
+            if (builder.length() > 0) {
+                builder.append(' ');
+            }
+            if ((len == 2 && path.regionMatches(tokenStart, "of", 0, 2))
+                    || (len == 3 && path.regionMatches(tokenStart, "the", 0, 3))) {
+                builder.append(path, tokenStart, tokenEnd);
+            } else {
+                builder.append(Character.toUpperCase(path.charAt(tokenStart)));
+                for (int j = tokenStart + 1; j < tokenEnd; j++) {
+                    char c = path.charAt(j);
+                    builder.append(c >= 'A' && c <= 'Z' ? (char) (c + ('a' - 'A')) : Character.toLowerCase(c));
+                }
+            }
+        }
+    }
+
+    private static int number(String text, int start, int end) {
         try {
-            return Integer.parseInt(text);
+            return Integer.parseInt(text, start, end, 10);
         } catch (NumberFormatException e) {
             return 0;
         }

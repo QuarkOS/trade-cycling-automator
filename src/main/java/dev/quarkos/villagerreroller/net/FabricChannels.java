@@ -50,6 +50,9 @@ public final class FabricChannels {
         //? if <1.20.5 {
         /*ServerPlayNetworking.registerGlobalReceiver(RerollIds.channel(), (server, player, handler, buf, responseSender) -> {
             byte[] data = RerollIds.read(buf);
+            if (data.length == 0) {
+                return;
+            }
             server.execute(() -> RerollHost.handle(player, data));
         });
         RerollHost.bind(new RerollHost.Transport() {
@@ -66,6 +69,9 @@ public final class FabricChannels {
         *///?} else {
         ServerPlayNetworking.registerGlobalReceiver(RerollPayload.TYPE, (payload, context) -> {
             byte[] data = payload.data();
+            if (data.length == 0) {
+                return;
+            }
             context.server().execute(() -> RerollHost.handle(context.player(), data));
         });
         RerollHost.bind(new RerollHost.Transport() {
