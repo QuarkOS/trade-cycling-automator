@@ -11,6 +11,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -120,6 +121,10 @@ public final class ProfessionPicks {
             copy.put(entry.getKey(), Map.copyOf(entry.getValue()));
         }
         return copy;
+    }
+
+    Map<String, Map<String, Integer>> professionsView() {
+        return Collections.unmodifiableMap(professions);
     }
 
     public Map<String, Integer> picks(String profession) {
