@@ -4,7 +4,9 @@ import dev.quarkos.villagerreroller.net.RerollCodec;
 import io.papermc.paper.plugin.configuration.PluginMeta;
 import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
 import io.papermc.paper.plugin.provider.classloader.PluginClassLoaderGroup;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.entity.HumanEntity;
@@ -26,6 +28,8 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.plugin.messaging.Messenger;
 import org.bukkit.plugin.messaging.PluginMessageListener;
 import org.bukkit.scheduler.BukkitScheduler;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -47,13 +51,38 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PaperRerollerPluginTest {
+    private static final int VILLAGER_ENTITY_ID = 42;
+    private static final AtomicInteger SERVER_TICK = new AtomicInteger();
 
     @TempDir
     Path tempDir;
+
+    @BeforeAll
+    static void initBukkitServer() {
+        Logger logger = Logger.getLogger("PaperRerollerPluginTest");
+        Server bukkitServer = (Server) Proxy.newProxyInstance(
+                Server.class.getClassLoader(),
+                new Class<?>[] { Server.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getCurrentTick" -> SERVER_TICK.get();
+                    case "getLogger" -> logger;
+                    case "getName" -> "TestPaperServer";
+                    case "getVersion" -> "1.20.1-test";
+                    case "getBukkitVersion" -> "1.20.1-R0.1-SNAPSHOT";
+                    default -> defaultValue(method.getReturnType());
+                });
+        Bukkit.setServer(bukkitServer);
+    }
+
+    @BeforeEach
+    void resetServerTick() {
+        SERVER_TICK.set(1000);
+    }
 
     @Test
     void unprivilegedSpamNeverScansWorldEntitiesAndIsRateLimited() {
@@ -170,6 +199,7 @@ class PaperRerollerPluginTest {
         Harness harness = createHarness();
         harness.plugin.getConfig().set("requirePermission", true);
 
+        SERVER_TICK.set(500);
         AtomicInteger worldGetEntitiesCalls = new AtomicInteger();
         AtomicLong tick = new AtomicLong(500L);
         World world = proxyWorld(worldGetEntitiesCalls, tick);
@@ -183,7 +213,7 @@ class PaperRerollerPluginTest {
         harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, player, packet);
         assertEquals(1, replies.size(), "second denied packet on same tick should be dropped");
 
-        tick.set(501L);
+        SERVER_TICK.set(501);
         harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, player, packet);
         assertEquals(2, replies.size(), "denied packet on next tick should be processed");
 
@@ -199,6 +229,7 @@ class PaperRerollerPluginTest {
         harness.plugin.getConfig().set("requirePermission", true);
         harness.plugin.getConfig().set("cooldownTicks", 5);
 
+        SERVER_TICK.set(600);
         AtomicInteger worldGetEntitiesCalls = new AtomicInteger();
         AtomicLong tick = new AtomicLong(600L);
         World world = proxyWorld(worldGetEntitiesCalls, tick);
@@ -219,12 +250,157 @@ class PaperRerollerPluginTest {
         assertTrue(harness.scheduledTask.get(), "reopen merchant task should be scheduled");
 
         // Next tick is still within cooldownTicks=5 -> returns COOLDOWN
-        tick.set(602L);
+        SERVER_TICK.set(602);
         byte[] second = RerollCodec.request(new RerollCodec.Request(42, 12));
         harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, player, second);
         assertEquals(2, replies.size());
         assertEquals(RerollCodec.Deny.COOLDOWN, replies.get(1).deny());
         assertEquals(0, worldGetEntitiesCalls.get());
+    }
+
+    @Test
+    void cooldownPersistsAcrossQuitAndCrossWorldFullTimeSkew() {
+        Harness harness = createHarness();
+        harness.plugin.getConfig().set("cooldownTicks", 6000);
+
+        AtomicInteger worldGetEntitiesCalls = new AtomicInteger();
+        World worldA = proxyWorld(worldGetEntitiesCalls, new AtomicLong(1000L));
+        World worldB = proxyWorld(worldGetEntitiesCalls, new AtomicLong(10000L));
+        AtomicReference<World> currentWorld = new AtomicReference<>(worldA);
+
+        Villager villager = proxyVillager(VILLAGER_ENTITY_ID, true, currentWorld);
+        List<RerollCodec.Result> replies = new ArrayList<>();
+        Player player = proxyPlayer(
+                UUID.randomUUID(), "Tester", currentWorld, true,
+                simpleView(proxyMerchantInventory(villager)), replies);
+
+        // Baseline: request 1 succeeds, immediate request 2 is denied with COOLDOWN.
+        assertEquals(RerollCodec.Deny.OK, sendRequest(harness.listener, player, replies, 1));
+        assertEquals(RerollCodec.Deny.COOLDOWN, sendRequest(harness.listener, player, replies, 2));
+
+        // Bypass A: disconnect must not clear an active cooldown.
+        harness.quit(player);
+        assertTrue(harness.hasCooldownEntry(player.getUniqueId()));
+        assertEquals(RerollCodec.Deny.COOLDOWN, sendRequest(harness.listener, player, replies, 3));
+
+        // Bypass B: moving to a world with higher getFullTime() must not clear an active cooldown.
+        SERVER_TICK.set(1001);
+        currentWorld.set(worldB);
+        assertEquals(RerollCodec.Deny.COOLDOWN, sendRequest(harness.listener, player, replies, 4));
+
+        // Advancing the monotonic server clock past cooldownTicks allows the next reroll.
+        SERVER_TICK.set(7000);
+        assertEquals(RerollCodec.Deny.OK, sendRequest(harness.listener, player, replies, 5));
+        assertEquals(0, worldGetEntitiesCalls.get());
+    }
+
+    @Test
+    void backwardWorldTimeDoesNotStallCooldownExpiration() {
+        Harness harness = createHarness();
+        harness.plugin.getConfig().set("cooldownTicks", 6000);
+
+        AtomicInteger worldGetEntitiesCalls = new AtomicInteger();
+        AtomicLong worldFullTime = new AtomicLong(5000L);
+        World world = proxyWorld(worldGetEntitiesCalls, worldFullTime);
+        AtomicReference<World> currentWorld = new AtomicReference<>(world);
+
+        Villager villager = proxyVillager(VILLAGER_ENTITY_ID, true, currentWorld);
+        List<RerollCodec.Result> replies = new ArrayList<>();
+        Player player = proxyPlayer(
+                UUID.randomUUID(), "TimeSetter", currentWorld, true,
+                simpleView(proxyMerchantInventory(villager)), replies);
+
+        assertEquals(RerollCodec.Deny.OK, sendRequest(harness.listener, player, replies, 1));
+
+        // /time set 0 moves world fullTime backward, while server ticks advance normally.
+        worldFullTime.set(0L);
+        SERVER_TICK.set(6999);
+        assertEquals(RerollCodec.Deny.COOLDOWN, sendRequest(harness.listener, player, replies, 2));
+
+        SERVER_TICK.set(7000);
+        assertEquals(RerollCodec.Deny.OK, sendRequest(harness.listener, player, replies, 3));
+    }
+
+    @Test
+    void onQuitPrunesExpiredEntriesWithoutRemovingActiveCooldowns() {
+        Harness harness = createHarness();
+        harness.plugin.getConfig().set("cooldownTicks", 6000);
+
+        AtomicInteger worldGetEntitiesCalls = new AtomicInteger();
+        World world = proxyWorld(worldGetEntitiesCalls, new AtomicLong(1000L));
+        AtomicReference<World> currentWorld = new AtomicReference<>(world);
+
+        Villager villager = proxyVillager(VILLAGER_ENTITY_ID, true, currentWorld);
+        MerchantInventory merchantInventory = proxyMerchantInventory(villager);
+
+        List<RerollCodec.Result> repliesA = new ArrayList<>();
+        Player playerA = proxyPlayer(
+                UUID.randomUUID(), "PlayerA", currentWorld, true,
+                simpleView(merchantInventory), repliesA);
+        List<RerollCodec.Result> repliesB = new ArrayList<>();
+        Player playerB = proxyPlayer(
+                UUID.randomUUID(), "PlayerB", currentWorld, true,
+                simpleView(merchantInventory), repliesB);
+
+        // Player A rerolls at tick 1000 and disconnects while still cooling down.
+        assertEquals(RerollCodec.Deny.OK, sendRequest(harness.listener, playerA, repliesA, 1));
+        SERVER_TICK.set(1500);
+        harness.quit(playerA);
+        assertTrue(harness.hasCooldownEntry(playerA.getUniqueId()));
+
+        // Player B rerolls at tick 6500.
+        SERVER_TICK.set(6500);
+        assertEquals(RerollCodec.Deny.OK, sendRequest(harness.listener, playerB, repliesB, 2));
+
+        // At tick 7000, Player A's cooldown has expired while Player B's is still active.
+        SERVER_TICK.set(7000);
+        harness.quit(playerB);
+        assertFalse(harness.hasCooldownEntry(playerA.getUniqueId()), "expired offline entry should be pruned");
+        assertTrue(harness.hasCooldownEntry(playerB.getUniqueId()), "active cooldown entry should be preserved");
+
+        // At tick 12500, Player B's cooldown has also expired and is pruned on quit.
+        SERVER_TICK.set(12500);
+        harness.quit(playerB);
+        assertFalse(harness.hasCooldownEntry(playerB.getUniqueId()), "expired quitting player entry should be pruned");
+    }
+
+    @Test
+    void loweringCooldownTicksInConfigTakesEffectImmediately() {
+        Harness harness = createHarness();
+        harness.plugin.getConfig().set("cooldownTicks", 6000);
+
+        AtomicInteger worldGetEntitiesCalls = new AtomicInteger();
+        World world = proxyWorld(worldGetEntitiesCalls, new AtomicLong(1000L));
+        AtomicReference<World> currentWorld = new AtomicReference<>(world);
+
+        Villager villager = proxyVillager(VILLAGER_ENTITY_ID, true, currentWorld);
+        List<RerollCodec.Result> replies = new ArrayList<>();
+        Player player = proxyPlayer(
+                UUID.randomUUID(), "AdminTest", currentWorld, true,
+                simpleView(proxyMerchantInventory(villager)), replies);
+
+        assertEquals(RerollCodec.Deny.OK, sendRequest(harness.listener, player, replies, 1));
+
+        SERVER_TICK.set(1010);
+        assertEquals(RerollCodec.Deny.COOLDOWN, sendRequest(harness.listener, player, replies, 2));
+
+        harness.plugin.getConfig().set("cooldownTicks", 10);
+        SERVER_TICK.set(1011);
+        assertEquals(RerollCodec.Deny.OK, sendRequest(harness.listener, player, replies, 3));
+    }
+
+    private static RerollCodec.Deny sendRequest(
+            PluginMessageListener listener,
+            Player player,
+            List<RerollCodec.Result> replies,
+            int nonce) {
+        int before = replies.size();
+        byte[] packet = RerollCodec.request(new RerollCodec.Request(VILLAGER_ENTITY_ID, nonce));
+        listener.onPluginMessageReceived(RerollCodec.CHANNEL, player, packet);
+        assertEquals(before + 1, replies.size(), "expected a reply packet");
+        RerollCodec.Result result = replies.get(replies.size() - 1);
+        assertEquals(nonce, result.nonce());
+        return result.deny();
     }
 
     private record Harness(JavaPlugin plugin, PluginMessageListener listener, AtomicBoolean scheduledTask) {
@@ -233,6 +409,16 @@ class PaperRerollerPluginTest {
             try {
                 Method onQuit = plugin.getClass().getMethod("onQuit", PlayerQuitEvent.class);
                 onQuit.invoke(plugin, new PlayerQuitEvent(player, (String) null));
+            } catch (ReflectiveOperationException e) {
+                throw new RuntimeException(e);
+            }
+        }
+
+        boolean hasCooldownEntry(UUID playerId) {
+            try {
+                Method method = plugin.getClass().getDeclaredMethod("hasCooldownEntry", UUID.class);
+                method.setAccessible(true);
+                return (boolean) method.invoke(plugin, playerId);
             } catch (ReflectiveOperationException e) {
                 throw new RuntimeException(e);
             }
@@ -269,6 +455,7 @@ class PaperRerollerPluginTest {
                 Server.class.getClassLoader(),
                 new Class<?>[] { Server.class },
                 (proxy, method, args) -> switch (method.getName()) {
+                    case "getCurrentTick" -> SERVER_TICK.get();
                     case "getMessenger" -> messenger;
                     case "getPluginManager" -> pluginManager;
                     case "getScheduler" -> scheduler;
@@ -420,11 +607,23 @@ class PaperRerollerPluginTest {
     }
 
     private static Villager proxyVillager(int entityId, boolean valid, World world, Location location) {
+        return proxyVillager(entityId, valid, new AtomicReference<>(world), location);
+    }
+
+    private static Villager proxyVillager(int entityId, boolean valid, AtomicReference<World> worldRef) {
+        return proxyVillager(entityId, valid, worldRef, null);
+    }
+
+    private static Villager proxyVillager(
+            int entityId,
+            boolean valid,
+            AtomicReference<World> worldRef,
+            Location fixedLocation) {
         AtomicReference<Villager.Profession> profession = new AtomicReference<>(Villager.Profession.LIBRARIAN);
         AtomicReference<Villager.Type> type = new AtomicReference<>(Villager.Type.PLAINS);
         AtomicInteger level = new AtomicInteger(1);
         AtomicInteger xp = new AtomicInteger(0);
-        MerchantRecipe freshRecipe = new MerchantRecipe(new ItemStack(org.bukkit.Material.BOOK), 0, 12, false);
+        MerchantRecipe freshRecipe = new MerchantRecipe(new ItemStack(Material.BOOK), 0, 12, false);
         AtomicReference<List<MerchantRecipe>> recipes = new AtomicReference<>(List.of(freshRecipe));
 
         return (Villager) Proxy.newProxyInstance(
@@ -433,14 +632,16 @@ class PaperRerollerPluginTest {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getEntityId" -> entityId;
                     case "isValid" -> valid;
-                    case "getWorld" -> world;
-                    case "getLocation" -> location;
+                    case "getWorld" -> worldRef.get();
+                    case "getLocation" -> fixedLocation != null
+                            ? fixedLocation
+                            : new Location(worldRef.get(), 0.0, 64.0, 0.0);
                     case "getProfession" -> profession.get();
                     case "setProfession" -> {
                         Villager.Profession next = (Villager.Profession) args[0];
                         profession.set(next);
-                        if (next != Villager.Profession.NONE) {
-                            recipes.set(List.of(new MerchantRecipe(new ItemStack(org.bukkit.Material.BOOK), 0, 12, false)));
+                        if (next != Villager.Profession.NONE && next != Villager.Profession.NITWIT) {
+                            recipes.set(List.of(new MerchantRecipe(new ItemStack(Material.BOOK), 0, 12, false)));
                         }
                         yield null;
                     }
@@ -463,7 +664,7 @@ class PaperRerollerPluginTest {
                     case "setRecipes" -> {
                         @SuppressWarnings("unchecked")
                         List<MerchantRecipe> next = (List<MerchantRecipe>) args[0];
-                        recipes.set(next);
+                        recipes.set(new ArrayList<>(next));
                         yield null;
                     }
                     case "equals" -> proxy == args[0];
@@ -480,6 +681,27 @@ class PaperRerollerPluginTest {
             InventoryView openInventory,
             List<RerollCodec.Result> replies,
             Location location) {
+        return proxyPlayer(uuid, name, new AtomicReference<>(world), hasPermission, openInventory, replies, location);
+    }
+
+    private static Player proxyPlayer(
+            UUID uuid,
+            String name,
+            AtomicReference<World> worldRef,
+            boolean hasPermission,
+            InventoryView openInventory,
+            List<RerollCodec.Result> replies) {
+        return proxyPlayer(uuid, name, worldRef, hasPermission, openInventory, replies, null);
+    }
+
+    private static Player proxyPlayer(
+            UUID uuid,
+            String name,
+            AtomicReference<World> worldRef,
+            boolean hasPermission,
+            InventoryView openInventory,
+            List<RerollCodec.Result> replies,
+            Location fixedLocation) {
         PlayerInventory inventory = (PlayerInventory) Proxy.newProxyInstance(
                 PlayerInventory.class.getClassLoader(),
                 new Class<?>[] { PlayerInventory.class },
@@ -496,8 +718,10 @@ class PaperRerollerPluginTest {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getUniqueId" -> uuid;
                     case "getName" -> name;
-                    case "getWorld" -> world;
-                    case "getLocation" -> location;
+                    case "getWorld" -> worldRef.get();
+                    case "getLocation" -> fixedLocation != null
+                            ? fixedLocation
+                            : new Location(worldRef.get(), 1.0, 64.0, 0.0);
                     case "isOnline" -> true;
                     case "hasPermission" -> hasPermission;
                     case "getOpenInventory" -> openInventory;

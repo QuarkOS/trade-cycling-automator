@@ -47,9 +47,8 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        UUID playerId = event.getPlayer().getUniqueId();
-        lastTick.remove(playerId);
-        lastDeniedTick.remove(playerId);
+        pruneExpiredCooldowns(serverTick());
+        lastDeniedTick.remove(event.getPlayer().getUniqueId());
     }
 
     private void advertise(Player player) {
@@ -69,7 +68,7 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
             return;
         }
         UUID playerId = player.getUniqueId();
-        long now = worldTick(player);
+        long now = serverTick();
         long lastDenied = lastDeniedTick.getOrDefault(playerId, -1L);
         if (RerollRules.coolingDown(now, lastDenied, 1)) {
             return;
@@ -251,7 +250,19 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         return RerollCodec.costKind(getConfig().getString("cost", "free"));
     }
 
-    private long worldTick(Player player) {
-        return player.getWorld().getFullTime();
+    private void pruneExpiredCooldowns(long now) {
+        if (lastTick.isEmpty()) {
+            return;
+        }
+        int cooldown = cooldownTicks();
+        lastTick.entrySet().removeIf(entry -> !RerollRules.coolingDown(now, entry.getValue(), cooldown));
+    }
+
+    private long serverTick() {
+        return Integer.toUnsignedLong(Bukkit.getCurrentTick());
+    }
+
+    boolean hasCooldownEntry(UUID playerId) {
+        return lastTick.containsKey(playerId);
     }
 }
