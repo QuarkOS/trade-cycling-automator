@@ -133,9 +133,11 @@ public final class ForgeChannels {
         }, settings);
         //? if <1.21.6 {
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.addListener(ForgeChannels::onLogin);
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.addListener(ForgeChannels::onLogout);
         //?}
         //? if >=1.21.6 {
         PlayerEvent.PlayerLoggedInEvent.BUS.addListener(ForgeChannels::onLogin);
+        PlayerEvent.PlayerLoggedOutEvent.BUS.addListener(ForgeChannels::onLogout);
         //?}
     }
 
@@ -181,6 +183,12 @@ public final class ForgeChannels {
     private static void onLogin(PlayerEvent.PlayerLoggedInEvent event) {
         if (event.getEntity() instanceof ServerPlayer player) {
             RerollHost.onJoin(player);
+        }
+    }
+
+    private static void onLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            RerollHost.onDisconnect(player);
         }
     }
 
