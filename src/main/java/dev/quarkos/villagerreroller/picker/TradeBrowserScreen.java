@@ -63,6 +63,7 @@ public final class TradeBrowserScreen extends PanelScreen {
     private TradeOdds.Pool pool = TradeOdds.Pool.EMPTY;
     private TradeOdds.Estimate estimate;
     private int estimatePace;
+    private double cachedHitProbability = Double.NaN;
     private List<String> pickIds = List.of();
     private int pickPage;
     private int picksPerPage;
@@ -416,6 +417,9 @@ public final class TradeBrowserScreen extends PanelScreen {
         saveFailed = false;
         catalog = TradeCatalog.browse(minecraft.level, job.id(), villager);
         pool = TradePools.from(catalog.novice(), catalog.offerCounts(), catalog.allowDuplicates());
+        cachedHitProbability = Double.NaN;
+        estimate = null;
+        estimatePace = 0;
         Map<String, List<TradeEntry>> groups = new LinkedHashMap<>();
         for (TradeCatalog.Offer offer : catalog.offers().values()) {
             TradeEntry entry = offer.entry();
@@ -507,6 +511,7 @@ public final class TradeBrowserScreen extends PanelScreen {
                 .sorted(Comparator.comparing((String id) -> !eligibility(id).canReroll())
                         .thenComparing(this::pickName).thenComparing(Comparator.naturalOrder())).toList();
         targets = job == null ? Map.of() : catalog.targets(picksForJob());
+        cachedHitProbability = Double.NaN;
         estimate = null;
         estimatePace = 0;
         if (villager != null && job != null && !busy()) {
@@ -693,7 +698,14 @@ public final class TradeBrowserScreen extends PanelScreen {
         int pace = JobSiteReroller.ticksPerAttempt();
         if (pace != estimatePace) {
             estimatePace = pace;
-            estimate = targets.isEmpty() || pool.listings().isEmpty() ? null : TradeOdds.estimate(pool, targets, pace);
+            if (targets.isEmpty() || pool.listings().isEmpty()) {
+                estimate = null;
+            } else {
+                if (Double.isNaN(cachedHitProbability)) {
+                    cachedHitProbability = TradeOdds.hitProbability(pool, targets);
+                }
+                estimate = TradeOdds.estimate(cachedHitProbability, pace);
+            }
         }
     }
 

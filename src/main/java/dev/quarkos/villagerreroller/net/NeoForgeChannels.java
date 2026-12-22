@@ -133,9 +133,11 @@ public final class NeoForgeChannels {
     private static void registerLegacy() {
         LEGACY.registerMessage(0, byte[].class,
                 (msg, buf) -> buf.writeBytes(msg),
-                NeoForgeChannels::readAll,
+                RerollIds::read,
                 (msg, ctx) -> {
-                    ctx.enqueueWork(() -> dispatch(msg, ctx.getDirection().getReceptionSide().isServer(), ctx.getSender()));
+                    if (msg.length > 0) {
+                        ctx.enqueueWork(() -> dispatch(msg, ctx.getDirection().getReceptionSide().isServer(), ctx.getSender()));
+                    }
                     ctx.setPacketHandled(true);
                 });
     }
@@ -145,13 +147,16 @@ public final class NeoForgeChannels {
     private static void registerPayload1204(RegisterPayloadHandlerEvent event) {
         event.registrar(RerollCodec.NAMESPACE).optional().play(
                 RerollIds.channel(),
-                buf -> new PlayBytes(readAll(buf)),
+                buf -> new PlayBytes(RerollIds.read(buf)),
                 NeoForgeChannels::handle1204);
     }
 
     private static void handle1204(PlayBytes payload, PlayPayloadContext context) {
-        boolean serverSide = context.flow() == net.minecraft.network.protocol.PacketFlow.SERVERBOUND;
         byte[] data = payload.data();
+        if (data.length == 0) {
+            return;
+        }
+        boolean serverSide = context.flow() == net.minecraft.network.protocol.PacketFlow.SERVERBOUND;
         ServerPlayer sender = context.player().orElse(null) instanceof ServerPlayer player ? player : null;
         context.workHandler().execute(() -> dispatch(data, serverSide, sender));
     }
@@ -190,8 +195,11 @@ public final class NeoForgeChannels {
     }
 
     private static void handle(RerollPayload payload, IPayloadContext context) {
-        boolean serverSide = context.flow() == net.minecraft.network.protocol.PacketFlow.SERVERBOUND;
         byte[] data = payload.data();
+        if (data.length == 0) {
+            return;
+        }
+        boolean serverSide = context.flow() == net.minecraft.network.protocol.PacketFlow.SERVERBOUND;
         ServerPlayer sender = context.player() instanceof ServerPlayer player ? player : null;
         context.enqueueWork(() -> dispatch(data, serverSide, sender));
     }
@@ -204,42 +212,12 @@ public final class NeoForgeChannels {
     }
 
     //? if <1.20.4 {
+    private static final ConnectionAccessor<Connection> CONNECTION = new ConnectionAccessor<>(Connection.class);
+
     private static Connection connection(ServerPlayer player) {
-        Object listener = player.connection;
-        if (listener == null) {
-            return null;
-        }
-        Class<?> type = listener.getClass();
-        while (type != null && type != Object.class) {
-            try {
-                var method = type.getDeclaredMethod("getConnection");
-                if (Connection.class.isAssignableFrom(method.getReturnType())) {
-                    method.setAccessible(true);
-                    return (Connection) method.invoke(listener);
-                }
-            } catch (ReflectiveOperationException ignored) {
-                // This class has no getConnection. The field is the next candidate.
-            }
-            try {
-                var field = type.getDeclaredField("connection");
-                if (Connection.class.isAssignableFrom(field.getType())) {
-                    field.setAccessible(true);
-                    return (Connection) field.get(listener);
-                }
-            } catch (ReflectiveOperationException ignored) {
-                // Declared on a superclass.
-            }
-            type = type.getSuperclass();
-        }
-        return null;
+        return CONNECTION.get(player.connection);
     }
     //?}
-
-    private static byte[] readAll(FriendlyByteBuf buf) {
-        byte[] data = new byte[buf.readableBytes()];
-        buf.readBytes(data);
-        return data;
-    }
 
     private static void dispatch(byte[] data, boolean serverSide, ServerPlayer sender) {
         if (serverSide) {

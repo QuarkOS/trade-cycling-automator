@@ -27,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, Long> lastTick = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastDeniedTick = new ConcurrentHashMap<>();
 
     @Override
     public void onEnable() {
@@ -46,7 +47,9 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        lastTick.remove(event.getPlayer().getUniqueId());
+        UUID playerId = event.getPlayer().getUniqueId();
+        lastTick.remove(playerId);
+        lastDeniedTick.remove(playerId);
     }
 
     private void advertise(Player player) {
@@ -76,27 +79,33 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         if (!(decoded instanceof RerollCodec.Request request)) {
             return;
         }
-        RerollCodec.Deny deny = validate(player, request.entityId());
+        UUID playerId = player.getUniqueId();
+        long now = worldTick(player);
+        long lastDenied = lastDeniedTick.getOrDefault(playerId, -1L);
+        if (RerollRules.coolingDown(now, lastDenied, 1)) {
+            return;
+        }
+        RerollCodec.Deny deny = validate(player, request.entityId(), config(), lastTick, now);
         if (deny != RerollCodec.Deny.OK) {
-            reply(player, request.nonce(), deny);
+            deny(player, playerId, now, request.nonce(), deny);
             return;
         }
         Villager villager = villager(player, request.entityId());
         if (villager == null) {
-            reply(player, request.nonce(), RerollCodec.Deny.NOT_TRADING);
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.NOT_TRADING);
             return;
         }
         if (!charge(player)) {
-            reply(player, request.nonce(), RerollCodec.Deny.COST);
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.COST);
             return;
         }
-        lastTick.put(player.getUniqueId(), worldTick(player));
+        lastTick.put(playerId, now);
         if (!reroll(villager)) {
-            reply(player, request.nonce(), RerollCodec.Deny.NO_PROFESSION);
+            deny(player, playerId, now, request.nonce(), RerollCodec.Deny.NO_PROFESSION);
             return;
         }
         reply(player, request.nonce(), RerollCodec.Deny.OK);
-        Bukkit.getScheduler().runTask(this, () -> {
+        getServer().getScheduler().runTask(this, () -> {
             if (player.isOnline() && villager.isValid()) {
                 player.closeInventory();
                 player.openMerchant(villager, true);
@@ -105,11 +114,11 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         getLogger().info("villager_reroller rerolled villager " + villager.getEntityId() + " for " + player.getName());
     }
 
-    private RerollCodec.Deny validate(Player player, int entityId) {
-        return validate(player, entityId, config(), lastTick);
+    static RerollCodec.Deny validate(Player player, int entityId, Config config, Map<UUID, Long> lastTick) {
+        return validate(player, entityId, config, lastTick, Long.MIN_VALUE);
     }
 
-    static RerollCodec.Deny validate(Player player, int entityId, Config config, Map<UUID, Long> lastTick) {
+    private static RerollCodec.Deny validate(Player player, int entityId, Config config, Map<UUID, Long> lastTick, long now) {
         if (!config.enabled()) {
             return RerollCodec.Deny.DISABLED;
         }
@@ -145,8 +154,9 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         if (RerollRules.locked(config.freshOnly(), villager.getVillagerLevel(), villager.getVillagerExperience(), used)) {
             return RerollCodec.Deny.LOCKED;
         }
+        long currentTick = now == Long.MIN_VALUE ? worldTick(player) : now;
         long last = lastTick.getOrDefault(player.getUniqueId(), -1L);
-        if (RerollRules.coolingDown(worldTick(player), last, config.cooldownTicks())) {
+        if (RerollRules.coolingDown(currentTick, last, config.cooldownTicks())) {
             return RerollCodec.Deny.COOLDOWN;
         }
         int emeralds = config.costKind() == RerollCodec.COST_EMERALDS ? countEmeralds(player) : 0;
@@ -187,6 +197,11 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
             return villager;
         }
         return null;
+    }
+
+    private void deny(Player player, UUID playerId, long now, int nonce, RerollCodec.Deny deny) {
+        lastDeniedTick.put(playerId, now);
+        reply(player, nonce, deny);
     }
 
     private boolean charge(Player player) {

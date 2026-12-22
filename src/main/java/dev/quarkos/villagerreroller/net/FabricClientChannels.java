@@ -35,11 +35,17 @@ public final class FabricClientChannels {
         //? if <1.20.5 {
         /*ClientPlayNetworking.registerGlobalReceiver(RerollIds.channel(), (client, handler, buf, responseSender) -> {
             byte[] data = RerollIds.read(buf);
+            if (data.length == 0) {
+                return;
+            }
             client.execute(() -> ServerRerollClient.accept(data));
         });
         *///?} else {
         ClientPlayNetworking.registerGlobalReceiver(RerollPayload.TYPE, (payload, context) -> {
             byte[] data = payload.data();
+            if (data.length == 0) {
+                return;
+            }
             context.client().execute(() -> ServerRerollClient.accept(data));
         });
         //?}
