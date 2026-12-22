@@ -12,9 +12,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Method;
-import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Authoritative reroll. The packet is ignored unless this process is a dedicated
@@ -22,12 +19,10 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class RerollHost {
     private static final Logger LOGGER = LoggerFactory.getLogger("villager_reroller");
-    static final long DENY_COOLDOWN_TICKS = 10L;
 
     private static ServerSettings settings = ServerSettings.defaults();
     private static Transport transport;
-    private static final Map<UUID, Long> LAST = new ConcurrentHashMap<>();
-    private static final Map<UUID, Long> LAST_DENY = new ConcurrentHashMap<>();
+    private static final RerollSessionTracker SESSIONS = new RerollSessionTracker();
 
     private RerollHost() {
     }
@@ -41,8 +36,7 @@ public final class RerollHost {
     public static void bind(Transport bound, ServerSettings loaded) {
         transport = bound;
         settings = loaded == null ? ServerSettings.defaults() : loaded.sanitize();
-        LAST.clear();
-        LAST_DENY.clear();
+        SESSIONS.clear();
         LOGGER.info(
                 "villager_reroller server config enabled={} cost={} amount={} cooldownTicks={} permission={} requirePermission={} opLevel={} freshOnly={} maxDistance={}",
                 settings.enabled(),
@@ -72,15 +66,9 @@ public final class RerollHost {
     }
 
     public static void onDisconnect(ServerPlayer player) {
-        if (player == null) {
-            return;
+        if (player != null) {
+            SESSIONS.remove(player.getUUID());
         }
-        UUID id = player.getUUID();
-        if (id == null) {
-            return;
-        }
-        LAST.remove(id);
-        LAST_DENY.remove(id);
     }
 
     public static void handle(ServerPlayer player, byte[] packet) {
@@ -105,7 +93,7 @@ public final class RerollHost {
             reply(player, request.nonce(), RerollCodec.Deny.COST);
             return;
         }
-        LAST.put(player.getUUID(), gameTime(player));
+        SESSIONS.recordAccepted(player.getUUID(), gameTime(player));
         if (!OfferSync.reroll(villager)) {
             reply(player, request.nonce(), RerollCodec.Deny.NO_PROFESSION);
             return;
@@ -138,7 +126,7 @@ public final class RerollHost {
             return RerollCodec.Deny.LOCKED;
         }
         long now = gameTime(player);
-        long last = LAST.getOrDefault(player.getUUID(), -1L);
+        long last = SESSIONS.lastAccepted(player.getUUID());
         if (RerollRules.coolingDown(now, last, settings.cooldownTicks())) {
             return RerollCodec.Deny.COOLDOWN;
         }
@@ -154,27 +142,14 @@ public final class RerollHost {
         if (transport == null || !transport.canSend(player)) {
             return;
         }
-        if (deny != RerollCodec.Deny.OK && throttleDenial(player)) {
-            return;
-        }
-        transport.send(player, RerollCodec.result(new RerollCodec.Result(nonce, deny)));
-        if (deny != RerollCodec.Deny.OK && deny != RerollCodec.Deny.COOLDOWN) {
-            LOGGER.debug("villager_reroller denied {} for {}: {}", deny, name(player), RerollCodec.CHANNEL);
-        }
-    }
-
-    private static boolean throttleDenial(ServerPlayer player) {
-        UUID id = player.getUUID();
-        if (id == null) {
-            return false;
-        }
-        long now = gameTime(player);
-        Long last = LAST_DENY.get(id);
-        if (last != null && now >= last && now - last < DENY_COOLDOWN_TICKS) {
-            return true;
-        }
-        LAST_DENY.put(id, now);
-        return false;
+        SESSIONS.reply(
+                player.getUUID(),
+                name(player),
+                gameTime(player),
+                nonce,
+                deny,
+                packet -> transport.send(player, packet),
+                LOGGER::debug);
     }
 
     private static Villager villager(ServerPlayer player, int entityId) {
