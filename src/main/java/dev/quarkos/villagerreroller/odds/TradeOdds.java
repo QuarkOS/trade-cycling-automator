@@ -24,7 +24,6 @@ import java.util.Random;
  */
 public final class TradeOdds {
     private static final int EMERALD_CAP = VanillaBookPrices.EMERALD_CAP;
-    private static final int COMBINATION_LIMIT = 100_000;
 
     private TradeOdds() {
     }
@@ -118,7 +117,10 @@ public final class TradeOdds {
         if (pool == null || targets == null || targets.isEmpty()) {
             return null;
         }
-        double probability = hitProbability(pool, targets);
+        return estimate(hitProbability(pool, targets), ticksPerAttempt);
+    }
+
+    public static Estimate estimate(double probability, int ticksPerAttempt) {
         if (!(probability > 0)) {
             return new Estimate(0, 0, "", "", true);
         }
@@ -177,13 +179,50 @@ public final class TradeOdds {
         if (pool == null || targets == null || targets.isEmpty() || pool.listings.isEmpty()) {
             return 0;
         }
-        double[] listingHit = new double[pool.listings.size()];
-        for (int i = 0; i < listingHit.length; i++) {
+        int n = pool.listings.size();
+        double[] listingHit = new double[n];
+        for (int i = 0; i < n; i++) {
             listingHit[i] = listingHit(pool.listings.get(i), targets);
+        }
+        if (pool.duplicates) {
+            double missOne = 0;
+            for (double hit : listingHit) {
+                missOne += 1 - hit;
+            }
+            missOne /= n;
+            double total = 0;
+            for (int count : pool.offerCounts) {
+                if (count > 0) {
+                    total += clampProbability(1.0 - Math.pow(missOne, count));
+                }
+            }
+            return total / pool.offerCounts.length;
+        }
+        int maxK = 0;
+        for (int count : pool.offerCounts) {
+            if (count > maxK) {
+                maxK = count;
+            }
+        }
+        maxK = Math.min(n, maxK);
+        if (maxK <= 0) {
+            return 0;
+        }
+        double[] avgMiss = new double[maxK + 1];
+        avgMiss[0] = 1.0;
+        for (int i = 1; i <= n; i++) {
+            double miss = 1.0 - listingHit[i - 1];
+            int upper = Math.min(i, maxK);
+            for (int j = upper; j >= 1; j--) {
+                avgMiss[j] = ((i - j) * avgMiss[j] + j * avgMiss[j - 1] * miss) / i;
+            }
         }
         double total = 0;
         for (int count : pool.offerCounts) {
-            total += attemptHit(listingHit, Math.max(0, count), pool.duplicates);
+            if (count > 0) {
+                int take = Math.min(count, n);
+                total += clampProbability(1.0 - avgMiss[take]);
+            }
         }
         return total / pool.offerCounts.length;
     }
@@ -308,77 +347,8 @@ public final class TradeOdds {
     public record RolledRow(String tradeId, int priceMin, int priceMax, Roll roll) {
     }
 
-    private static double attemptHit(double[] listingHit, int count, boolean duplicates) {
-        int n = listingHit.length;
-        if (n == 0 || count <= 0) {
-            return 0;
-        }
-        if (duplicates) {
-            double missOne = 0;
-            for (double hit : listingHit) {
-                missOne += 1 - hit;
-            }
-            missOne /= n;
-            return 1 - Math.pow(missOne, count);
-        }
-        int take = Math.min(count, n);
-        double ways = combinations(n, take);
-        if (ways <= 0 || ways > COMBINATION_LIMIT) {
-            return sampledAttempt(listingHit, take);
-        }
-        return 1 - missSum(listingHit, take, 0, 1) / ways;
-    }
-
-    private static double sampledAttempt(double[] listingHit, int take) {
-        // Only used if a datapack pool is too large to enumerate. The sample is seeded.
-        Random random = new Random(0x5EEDL);
-        int trials = 20_000;
-        int hits = 0;
-        List<Integer> bag = new ArrayList<>();
-        for (int trial = 0; trial < trials; trial++) {
-            bag.clear();
-            for (int i = 0; i < listingHit.length; i++) {
-                bag.add(i);
-            }
-            boolean hit = false;
-            for (int drawn = 0; drawn < take && !bag.isEmpty(); drawn++) {
-                int index = bag.remove(random.nextInt(bag.size()));
-                if (random.nextDouble() < listingHit[index]) {
-                    hit = true;
-                    break;
-                }
-            }
-            if (hit) {
-                hits++;
-            }
-        }
-        return hits / (double) trials;
-    }
-
-    private static double missSum(double[] listingHit, int left, int start, double product) {
-        if (left == 0) {
-            return product;
-        }
-        double sum = 0;
-        for (int i = start; i <= listingHit.length - left; i++) {
-            sum += missSum(listingHit, left - 1, i + 1, product * (1 - listingHit[i]));
-        }
-        return sum;
-    }
-
-    private static double combinations(int n, int k) {
-        if (k < 0 || k > n) {
-            return 0;
-        }
-        if (k == 0 || k == n) {
-            return 1;
-        }
-        k = Math.min(k, n - k);
-        double value = 1;
-        for (int i = 1; i <= k; i++) {
-            value = value * (n - k + i) / i;
-        }
-        return value;
+    private static double clampProbability(double value) {
+        return Math.max(0.0, Math.min(1.0, value));
     }
 
     private static double listingHit(Listing listing, Map<String, Integer> targets) {
