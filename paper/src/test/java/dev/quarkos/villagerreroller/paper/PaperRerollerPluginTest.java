@@ -5,6 +5,7 @@ import io.papermc.paper.plugin.configuration.PluginMeta;
 import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
 import io.papermc.paper.plugin.provider.classloader.PluginClassLoaderGroup;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.entity.HumanEntity;
@@ -40,13 +41,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -216,7 +218,7 @@ class PaperRerollerPluginTest {
         assertEquals(1, replies.size());
         assertEquals(11, replies.get(0).nonce());
         assertEquals(RerollCodec.Deny.OK, replies.get(0).deny());
-        assertTrue(harness.scheduledTask.get(), "reopen merchant task should be scheduled");
+        assertFalse(harness.scheduledTasks.isEmpty(), "reopen merchant task should be scheduled");
 
         // Next tick is still within cooldownTicks=5 -> returns COOLDOWN
         tick.set(602L);
@@ -227,7 +229,181 @@ class PaperRerollerPluginTest {
         assertEquals(0, worldGetEntitiesCalls.get());
     }
 
-    private record Harness(JavaPlugin plugin, PluginMessageListener listener, AtomicBoolean scheduledTask) {
+    @Test
+    void normalInRangePlayerReopensMerchantWithoutForce() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 1));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        assertEquals(RerollCodec.Deny.OK, lastDeny(fixture.playerAState));
+
+        fixture.harness.runScheduledTasks();
+
+        assertEquals(1, fixture.playerAState.closeInventoryCalls);
+        assertEquals(1, fixture.playerAState.openMerchantCalls.size());
+        OpenMerchantCall call = fixture.playerAState.openMerchantCalls.get(0);
+        assertEquals(fixture.villager, call.merchant());
+        assertFalse(call.force(), "openMerchant must never use force=true");
+    }
+
+    @Test
+    void crossWorldTeleportAndClosedInventorySkipsDeferredReopen() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 2));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        fixture.playerAState.topInventory = null;
+        fixture.playerAState.world = fixture.worldB;
+        fixture.playerAState.x = 10000.0;
+        fixture.playerAState.z = 10000.0;
+
+        assertDoesNotThrow(fixture.harness::runScheduledTasks);
+
+        assertEquals(0, fixture.playerAState.closeInventoryCalls);
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+    }
+
+    @Test
+    void crossWorldTeleportWithStaleInventorySkipsDeferredReopenWithoutThrowing() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 3));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        fixture.playerAState.world = fixture.worldB;
+        fixture.playerAState.x = 10000.0;
+        fixture.playerAState.z = 10000.0;
+
+        assertDoesNotThrow(fixture.harness::runScheduledTasks);
+
+        assertEquals(0, fixture.playerAState.closeInventoryCalls);
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+    }
+
+    @Test
+    void movingOutOfRangeInSameWorldSkipsDeferredReopen() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 4));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        fixture.playerAState.x = 25.0;
+
+        fixture.harness.runScheduledTasks();
+
+        assertEquals(0, fixture.playerAState.closeInventoryCalls);
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+    }
+
+    @Test
+    void anotherPlayerTakingOwnershipSkipsDeferredReopen() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 5));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        fixture.villagerState.trader = fixture.playerB;
+
+        fixture.harness.runScheduledTasks();
+
+        assertEquals(0, fixture.playerAState.closeInventoryCalls);
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+    }
+
+    @Test
+    void closingTradeMenuBeforeNextTickSkipsDeferredReopen() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 6));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        fixture.playerAState.topInventory = null;
+
+        fixture.harness.runScheduledTasks();
+
+        assertEquals(0, fixture.playerAState.closeInventoryCalls);
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+    }
+
+    @Test
+    void villagerLosingProfessionOrBecomingInvalidSkipsDeferredReopen() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 7));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        fixture.villagerState.profession = Villager.Profession.NONE;
+
+        fixture.harness.runScheduledTasks();
+
+        assertEquals(0, fixture.playerAState.closeInventoryCalls);
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+
+        fixture.villagerState.profession = Villager.Profession.LIBRARIAN;
+        fixture.worldAState.fullTime += 5L;
+
+        byte[] request2 = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 8));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request2);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        fixture.villagerState.valid = false;
+
+        fixture.harness.runScheduledTasks();
+
+        assertEquals(0, fixture.playerAState.closeInventoryCalls);
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+    }
+
+    @Test
+    void initialValidationRejectsWhenAnotherPlayerIsActiveTrader() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        fixture.villagerState.trader = fixture.playerB;
+
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 9));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(RerollCodec.Deny.NOT_TRADING, lastDeny(fixture.playerAState));
+        assertTrue(fixture.harness.scheduledTasks.isEmpty());
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+    }
+
+    @Test
+    void playerDisconnectingBeforeNextTickSkipsDeferredReopen() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 10));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        fixture.playerAState.online = false;
+
+        fixture.harness.runScheduledTasks();
+
+        assertEquals(0, fixture.playerAState.closeInventoryCalls);
+        assertTrue(fixture.playerAState.openMerchantCalls.isEmpty());
+    }
+
+    @Test
+    void nullVillagerTraderStillAllowsReopenWhenPlayerHoldsMerchantInventory() {
+        ReopenFixture fixture = new ReopenFixture(createHarness());
+        fixture.villagerState.trader = null;
+
+        byte[] request = RerollCodec.request(new RerollCodec.Request(fixture.villagerState.entityId, 11));
+        fixture.harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, fixture.playerA, request);
+
+        assertEquals(1, fixture.harness.scheduledTasks.size());
+        assertEquals(RerollCodec.Deny.OK, lastDeny(fixture.playerAState));
+
+        fixture.harness.runScheduledTasks();
+
+        assertEquals(1, fixture.playerAState.closeInventoryCalls);
+        assertEquals(1, fixture.playerAState.openMerchantCalls.size());
+        assertEquals(fixture.villager, fixture.playerAState.openMerchantCalls.get(0).merchant());
+        assertFalse(fixture.playerAState.openMerchantCalls.get(0).force());
+    }
+
+    private record Harness(JavaPlugin plugin, PluginMessageListener listener, List<Runnable> scheduledTasks) {
         @SuppressWarnings("deprecation")
         void quit(Player player) {
             try {
@@ -237,11 +413,19 @@ class PaperRerollerPluginTest {
                 throw new RuntimeException(e);
             }
         }
+
+        void runScheduledTasks() {
+            List<Runnable> tasks = new ArrayList<>(scheduledTasks);
+            scheduledTasks.clear();
+            for (Runnable task : tasks) {
+                task.run();
+            }
+        }
     }
 
     private Harness createHarness() {
         AtomicReference<PluginMessageListener> capturedListener = new AtomicReference<>();
-        AtomicBoolean scheduledTask = new AtomicBoolean();
+        List<Runnable> scheduledTasks = new ArrayList<>();
 
         Messenger messenger = (Messenger) Proxy.newProxyInstance(
                 Messenger.class.getClassLoader(),
@@ -258,8 +442,8 @@ class PaperRerollerPluginTest {
                 BukkitScheduler.class.getClassLoader(),
                 new Class<?>[] { BukkitScheduler.class },
                 (proxy, method, args) -> {
-                    if ("runTask".equals(method.getName())) {
-                        scheduledTask.set(true);
+                    if ("runTask".equals(method.getName()) && args != null && args.length >= 2 && args[1] instanceof Runnable task) {
+                        scheduledTasks.add(task);
                     }
                     return defaultValue(method.getReturnType());
                 });
@@ -289,7 +473,7 @@ class PaperRerollerPluginTest {
 
             PluginMessageListener listener = capturedListener.get();
             assertNotNull(listener, "onEnable() must register an incoming PluginMessageListener");
-            return new Harness(plugin, listener, scheduledTask);
+            return new Harness(plugin, listener, scheduledTasks);
         } catch (Exception e) {
             throw new RuntimeException("Failed to initialize PaperRerollerPlugin in test", e);
         }
@@ -391,6 +575,149 @@ class PaperRerollerPluginTest {
         }
     }
 
+    private static final class ReopenFixture {
+        final Harness harness;
+        final WorldState worldAState;
+        final World worldA;
+        final World worldB;
+        final VillagerState villagerState;
+        final Villager villager;
+        final PlayerState playerAState;
+        final Player playerA;
+        final Player playerB;
+
+        ReopenFixture(Harness harness) {
+            this.harness = harness;
+            this.worldAState = new WorldState("worldA", 100L);
+            this.worldA = createWorld(worldAState);
+            this.worldB = createWorld(new WorldState("worldB", 100L));
+
+            this.villagerState = new VillagerState(42, worldA, 0.0, 64.0, 0.0);
+            this.villager = createVillager(villagerState);
+
+            this.playerAState = new PlayerState("PlayerA", worldA, 2.0, 64.0, 0.0);
+            this.playerA = createPlayer(playerAState, villagerState);
+            this.playerAState.topInventory = proxyMerchantInventory(villager);
+            this.villagerState.trader = playerA;
+
+            PlayerState playerBState = new PlayerState("PlayerB", worldA, 1.0, 64.0, 0.0);
+            this.playerB = createPlayer(playerBState, villagerState);
+        }
+    }
+
+    private static RerollCodec.Deny lastDeny(PlayerState state) {
+        byte[] last = state.sentMessages.get(state.sentMessages.size() - 1);
+        RerollCodec.Result result = (RerollCodec.Result) RerollCodec.decode(last);
+        return result.deny();
+    }
+
+    private static World createWorld(WorldState state) {
+        return (World) Proxy.newProxyInstance(
+                World.class.getClassLoader(),
+                new Class<?>[] { World.class },
+                (self, method, args) -> switch (method.getName()) {
+                    case "getName" -> state.name;
+                    case "getFullTime" -> state.fullTime;
+                    case "equals" -> self == args[0];
+                    case "hashCode" -> System.identityHashCode(self);
+                    case "toString" -> "World(" + state.name + ")";
+                    default -> defaultValue(method.getReturnType());
+                });
+    }
+
+    private static Villager createVillager(VillagerState state) {
+        return (Villager) Proxy.newProxyInstance(
+                Villager.class.getClassLoader(),
+                new Class<?>[] { Villager.class },
+                (self, method, args) -> switch (method.getName()) {
+                    case "getEntityId" -> state.entityId;
+                    case "isValid" -> state.valid;
+                    case "getWorld" -> state.world;
+                    case "getLocation" -> new Location(state.world, state.x, state.y, state.z);
+                    case "getProfession" -> state.profession;
+                    case "setProfession" -> {
+                        Villager.Profession profession = (Villager.Profession) args[0];
+                        state.profession = profession;
+                        if (profession != null
+                                && profession != Villager.Profession.NONE
+                                && profession != Villager.Profession.NITWIT) {
+                            state.recipes = List.of(new MerchantRecipe(new ItemStack(Material.EMERALD), 12));
+                        }
+                        yield null;
+                    }
+                    case "getVillagerType" -> state.type;
+                    case "setVillagerType" -> {
+                        state.type = (Villager.Type) args[0];
+                        yield null;
+                    }
+                    case "getVillagerLevel" -> state.level;
+                    case "setVillagerLevel" -> {
+                        state.level = (int) args[0];
+                        yield null;
+                    }
+                    case "getVillagerExperience" -> state.experience;
+                    case "setVillagerExperience" -> {
+                        state.experience = (int) args[0];
+                        yield null;
+                    }
+                    case "getRecipes" -> new ArrayList<>(state.recipes);
+                    case "setRecipes" -> {
+                        @SuppressWarnings("unchecked")
+                        List<MerchantRecipe> recipes = (List<MerchantRecipe>) args[0];
+                        state.recipes = new ArrayList<>(recipes);
+                        yield null;
+                    }
+                    case "getTrader" -> state.trader;
+                    case "equals" -> self == args[0];
+                    case "hashCode" -> System.identityHashCode(self);
+                    case "toString" -> "Villager(" + state.entityId + ")";
+                    default -> defaultValue(method.getReturnType());
+                });
+    }
+
+    private static Player createPlayer(PlayerState state, VillagerState villagerState) {
+        PlayerInventory inventory = (PlayerInventory) Proxy.newProxyInstance(
+                PlayerInventory.class.getClassLoader(),
+                new Class<?>[] { PlayerInventory.class },
+                (invSelf, invMethod, invArgs) ->
+                        "getContents".equals(invMethod.getName()) ? new ItemStack[0] : defaultValue(invMethod.getReturnType()));
+        return (Player) Proxy.newProxyInstance(
+                Player.class.getClassLoader(),
+                new Class<?>[] { Player.class },
+                (self, method, args) -> switch (method.getName()) {
+                    case "getUniqueId" -> state.uuid;
+                    case "getName" -> state.name;
+                    case "isOnline" -> state.online;
+                    case "getWorld" -> state.world;
+                    case "getLocation" -> new Location(state.world, state.x, state.y, state.z);
+                    case "getOpenInventory" -> new TestInventoryView((HumanEntity) self, state);
+                    case "getInventory" -> inventory;
+                    case "closeInventory" -> {
+                        state.closeInventoryCalls++;
+                        state.topInventory = null;
+                        if (villagerState.trader == self) {
+                            villagerState.trader = null;
+                        }
+                        yield null;
+                    }
+                    case "openMerchant" -> {
+                        state.openMerchantCalls.add(new OpenMerchantCall((Merchant) args[0], (boolean) args[1]));
+                        yield null;
+                    }
+                    case "getListeningPluginChannels" -> Set.of(RerollCodec.CHANNEL);
+                    case "sendPluginMessage" -> {
+                        state.sentMessages.add((byte[]) args[2]);
+                        yield null;
+                    }
+                    case "hasPermission" -> true;
+                    case "getTotalExperience" -> 0;
+                    case "equals" -> self == args[0];
+                    case "hashCode" -> System.identityHashCode(self);
+                    case "toString" -> "Player(" + state.name + ")";
+                    default -> defaultValue(method.getReturnType());
+                });
+    }
+
     private static World proxyWorld(AtomicInteger getEntitiesCalls, AtomicLong fullTime) {
         return (World) Proxy.newProxyInstance(
                 World.class.getClassLoader(),
@@ -411,11 +738,11 @@ class PaperRerollerPluginTest {
         return (MerchantInventory) Proxy.newProxyInstance(
                 MerchantInventory.class.getClassLoader(),
                 new Class<?>[] { MerchantInventory.class },
-                (proxy, method, args) -> {
-                    if ("getMerchant".equals(method.getName())) {
-                        return merchant;
-                    }
-                    return defaultValue(method.getReturnType());
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getMerchant" -> merchant;
+                    case "equals" -> proxy == args[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    default -> defaultValue(method.getReturnType());
                 });
     }
 
@@ -424,7 +751,7 @@ class PaperRerollerPluginTest {
         AtomicReference<Villager.Type> type = new AtomicReference<>(Villager.Type.PLAINS);
         AtomicInteger level = new AtomicInteger(1);
         AtomicInteger xp = new AtomicInteger(0);
-        MerchantRecipe freshRecipe = new MerchantRecipe(new ItemStack(org.bukkit.Material.BOOK), 0, 12, false);
+        MerchantRecipe freshRecipe = new MerchantRecipe(new ItemStack(Material.BOOK), 0, 12, false);
         AtomicReference<List<MerchantRecipe>> recipes = new AtomicReference<>(List.of(freshRecipe));
 
         return (Villager) Proxy.newProxyInstance(
@@ -440,7 +767,7 @@ class PaperRerollerPluginTest {
                         Villager.Profession next = (Villager.Profession) args[0];
                         profession.set(next);
                         if (next != Villager.Profession.NONE) {
-                            recipes.set(List.of(new MerchantRecipe(new ItemStack(org.bukkit.Material.BOOK), 0, 12, false)));
+                            recipes.set(List.of(new MerchantRecipe(new ItemStack(Material.BOOK), 0, 12, false)));
                         }
                         yield null;
                     }
@@ -598,5 +925,107 @@ class PaperRerollerPluginTest {
             return '\0';
         }
         return null;
+    }
+
+    private record OpenMerchantCall(Merchant merchant, boolean force) {
+    }
+
+    private static final class WorldState {
+        final String name;
+        long fullTime;
+
+        WorldState(String name, long fullTime) {
+            this.name = name;
+            this.fullTime = fullTime;
+        }
+    }
+
+    private static final class VillagerState {
+        final int entityId;
+        World world;
+        double x;
+        double y;
+        double z;
+        boolean valid = true;
+        Villager.Profession profession = Villager.Profession.LIBRARIAN;
+        Villager.Type type = Villager.Type.PLAINS;
+        int level = 1;
+        int experience = 0;
+        List<MerchantRecipe> recipes = List.of(new MerchantRecipe(new ItemStack(Material.EMERALD), 12));
+        HumanEntity trader;
+
+        VillagerState(int entityId, World world, double x, double y, double z) {
+            this.entityId = entityId;
+            this.world = world;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+    }
+
+    private static final class PlayerState {
+        final UUID uuid = UUID.randomUUID();
+        final String name;
+        final List<byte[]> sentMessages = new ArrayList<>();
+        final List<OpenMerchantCall> openMerchantCalls = new ArrayList<>();
+        World world;
+        double x;
+        double y;
+        double z;
+        boolean online = true;
+        Inventory topInventory;
+        int closeInventoryCalls;
+
+        PlayerState(String name, World world, double x, double y, double z) {
+            this.name = name;
+            this.world = world;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+    }
+
+    private static final class TestInventoryView extends InventoryView {
+        private final HumanEntity player;
+        private final PlayerState state;
+
+        TestInventoryView(HumanEntity player, PlayerState state) {
+            this.player = player;
+            this.state = state;
+        }
+
+        @Override
+        public Inventory getTopInventory() {
+            return state.topInventory;
+        }
+
+        @Override
+        public Inventory getBottomInventory() {
+            return null;
+        }
+
+        @Override
+        public HumanEntity getPlayer() {
+            return player;
+        }
+
+        @Override
+        public InventoryType getType() {
+            return InventoryType.MERCHANT;
+        }
+
+        @Override
+        public String getTitle() {
+            return "Merchant";
+        }
+
+        @Override
+        public String getOriginalTitle() {
+            return "Merchant";
+        }
+
+        @Override
+        public void setTitle(String title) {
+        }
     }
 }
