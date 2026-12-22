@@ -131,8 +131,7 @@ public final class TradeEntry {
                 return false;
             }
             ItemEnchantments stored = result.get(DataComponents.STORED_ENCHANTMENTS);
-            return stored != null && stored.entrySet().stream()
-                    .anyMatch(entry -> entry.getKey().is(key) && entry.getIntValue() == level);
+            return stored != null && level > 0 && stored.getLevel(enchantment) == level;
         });
     }
     //?}

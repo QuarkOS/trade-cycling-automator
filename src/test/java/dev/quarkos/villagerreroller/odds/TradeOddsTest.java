@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -187,6 +188,115 @@ class TradeOddsTest {
         assertTrue(impossible.impossible());
         assertEquals(8, AttemptPace.TRADE_CYCLING_TICKS);
         assertEquals(140, AttemptPace.JOB_SITE_TICKS);
+    }
+
+    @Test
+    void largeWithoutReplacementPoolsStayExactAboveCombinationLimit() {
+        // n=24, k=6 has C(24, 6) = 134,596 > 100,000.
+        TradeOdds.Pool pool24k6 = rangedPool(24, new int[]{6});
+        assertEquals(0.5 * (6.0 / 24.0), TradeOdds.hitProbability(pool24k6, target("item:0", 5)), 1e-12);
+        Map<String, Integer> threeSureHits = new LinkedHashMap<>();
+        threeSureHits.put("item:0", 10);
+        threeSureHits.put("item:1", 10);
+        threeSureHits.put("item:2", 10);
+        double expectedThreeOf24 = 1.0 - (18.0 * 17.0 * 16.0) / (24.0 * 23.0 * 22.0);
+        assertEquals(expectedThreeOf24, TradeOdds.hitProbability(pool24k6, threeSureHits), 1e-12);
+
+        Map<String, Integer> mixedTargets = new LinkedHashMap<>();
+        mixedTargets.put("item:0", 5); // 0.5
+        mixedTargets.put("item:1", 3); // 0.3
+        mixedTargets.put("item:2", 7); // 0.7
+        agree(pool24k6, mixedTargets);
+
+        // n=24, offerCounts=[4, 5, 6] combines all three counts in a single DP pass.
+        TradeOdds.Pool pool24Mixed = rangedPool(24, new int[]{4, 5, 6});
+        double miss4 = (20.0 * 19.0 * 18.0) / (24.0 * 23.0 * 22.0);
+        double miss5 = (19.0 * 18.0 * 17.0) / (24.0 * 23.0 * 22.0);
+        double miss6 = (18.0 * 17.0 * 16.0) / (24.0 * 23.0 * 22.0);
+        double expectedMixed = ((1.0 - miss4) + (1.0 - miss5) + (1.0 - miss6)) / 3.0;
+        assertEquals(expectedMixed, TradeOdds.hitProbability(pool24Mixed, threeSureHits), 1e-12);
+        agree(pool24Mixed, mixedTargets);
+
+        // n=50, k=10 has C(50, 10) > 10^10.
+        TradeOdds.Pool pool50k10 = rangedPool(50, new int[]{10});
+        assertEquals(0.5 * (10.0 / 50.0), TradeOdds.hitProbability(pool50k10, target("item:0", 5)), 1e-12);
+        Map<String, Integer> fiveSureHits = new LinkedHashMap<>();
+        for (int i = 0; i < 5; i++) {
+            fiveSureHits.put("item:" + i, 10);
+        }
+        double missFiveOf50 = 1.0;
+        for (int i = 0; i < 5; i++) {
+            missFiveOf50 *= (40.0 - i) / (50.0 - i);
+        }
+        assertEquals(1.0 - missFiveOf50, TradeOdds.hitProbability(pool50k10, fiveSureHits), 1e-12);
+        agree(pool50k10, mixedTargets);
+
+        // All listings hit or all listings miss stay cleanly clamped in [0, 1].
+        Map<String, Integer> allHit = new LinkedHashMap<>();
+        for (int i = 0; i < 50; i++) {
+            allHit.put("item:" + i, 10);
+        }
+        assertEquals(1.0, TradeOdds.hitProbability(pool50k10, allHit), 1e-12);
+        assertEquals(0.0, TradeOdds.hitProbability(pool50k10, target("item:0", 0)), 1e-12);
+    }
+
+    @Test
+    void edgeCaseOfferCountsAndEmptyPools() {
+        assertEquals(0.0, TradeOdds.hitProbability(TradeOdds.Pool.EMPTY, target("item:0", 10)), 1e-12);
+
+        TradeOdds.Pool zeroCounts = rangedPool(5, new int[]{0, -2});
+        assertEquals(0.0, TradeOdds.hitProbability(zeroCounts, target("item:0", 10)), 1e-12);
+
+        TradeOdds.Pool overCount = rangedPool(3, new int[]{10});
+        assertEquals(1.0, TradeOdds.hitProbability(overCount, target("item:0", 10)), 1e-12);
+
+        TradeOdds.Pool mixedZeroAndOver = rangedPool(3, new int[]{0, 2, 10});
+        // count=0 -> 0, count=2 -> 2/3, count=10 (clamped to 3) -> 1; average = 5/9.
+        assertEquals(5.0 / 9.0, TradeOdds.hitProbability(mixedZeroAndOver, target("item:0", 10)), 1e-12);
+    }
+
+    @Test
+    void estimateFromProbabilityHandlesNonPositiveAndPaceChanges() {
+        for (double nonPositive : new double[]{0.0, -0.5, Double.NaN}) {
+            TradeOdds.Estimate impossible = TradeOdds.estimate(nonPositive, AttemptPace.JOB_SITE_TICKS);
+            assertTrue(impossible.impossible());
+            assertEquals(0.0, impossible.probability(), 1e-12);
+            assertEquals(0L, impossible.oneIn());
+            assertEquals("", impossible.oneInText());
+            assertEquals("", impossible.timeText());
+        }
+
+        double probability = 2.0 / 3.0;
+        TradeOdds.Estimate jobSite = TradeOdds.estimate(probability, AttemptPace.JOB_SITE_TICKS);
+        assertFalse(jobSite.impossible());
+        assertEquals(probability, jobSite.probability(), 1e-12);
+        assertEquals(2L, jobSite.oneIn());
+        assertEquals("2", jobSite.oneInText());
+        assertEquals("14 sec", jobSite.timeText());
+
+        TradeOdds.Estimate cycling = TradeOdds.estimate(probability, AttemptPace.TRADE_CYCLING_TICKS);
+        assertFalse(cycling.impossible());
+        assertEquals(2L, cycling.oneIn());
+        assertEquals("2", cycling.oneInText());
+        assertEquals("<1 sec", cycling.timeText());
+
+        TradeOdds.Estimate slow = TradeOdds.estimate(0.01, 140);
+        assertEquals(100L, slow.oneIn());
+        assertEquals("100", slow.oneInText());
+        assertEquals("12 min", slow.timeText());
+
+        TradeOdds.Estimate clampedTicks = TradeOdds.estimate(0.05, 0);
+        assertEquals(20L, clampedTicks.oneIn());
+        assertEquals("1 sec", clampedTicks.timeText());
+    }
+
+    private static TradeOdds.Pool rangedPool(int n, int[] offerCounts) {
+        List<TradeOdds.RolledRow> rows = new java.util.ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            String id = "item:" + i;
+            rows.add(new TradeOdds.RolledRow(id, 1, 10, TradeOdds.Roll.fixed(id)));
+        }
+        return TradeOdds.pool(rows, offerCounts, false);
     }
 
     private static void agree(TradeOdds.Pool pool, Map<String, Integer> targets) {

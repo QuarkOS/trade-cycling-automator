@@ -6,6 +6,8 @@ import net.minecraft.resources.Identifier;
 
 /** Channel id shared by the pre-1.20.5 packet APIs. */
 public final class RerollIds {
+    private static final byte[] EMPTY = new byte[0];
+
     private RerollIds() {
     }
 
@@ -24,7 +26,15 @@ public final class RerollIds {
     }
 
     public static byte[] read(FriendlyByteBuf buf) {
-        byte[] data = new byte[buf.readableBytes()];
+        int readable = buf.readableBytes();
+        if (readable <= 0) {
+            return EMPTY;
+        }
+        if (readable > RerollCodec.MAX_BYTES) {
+            buf.skipBytes(readable);
+            return EMPTY;
+        }
+        byte[] data = new byte[readable];
         buf.readBytes(data);
         return data;
     }
