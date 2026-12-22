@@ -61,8 +61,9 @@ public final class RegistryTrades26_3 {
             return List.of();
         }
         List<TradeEntry> entries = new ArrayList<>();
+        RegistryAccess matchRegistries = level.registryAccess();
         int[] index = {0};
-        set.trades().stream().forEach(holder -> expand(holder.value(), registries, villager, entries, "trade-" + index[0]++));
+        set.trades().stream().forEach(holder -> expand(holder.value(), registries, matchRegistries, villager, entries, "trade-" + index[0]++));
         entries.sort(Comparator
                 .comparing((TradeEntry entry) -> entry.id.startsWith("enchant:"))
                 .thenComparing(entry -> entry.name));
@@ -112,7 +113,7 @@ public final class RegistryTrades26_3 {
         return new int[]{VanillaRoll.OFFERS_PER_LEVEL};
     }
 
-    private static void expand(VillagerTrade trade, RegistryAccess registries, Villager villager,
+    private static void expand(VillagerTrade trade, RegistryAccess registries, RegistryAccess matchRegistries, Villager villager,
                                List<TradeEntry> entries, String group) {
         if (!RegistryTradeDetails.fitsVariant(trade, registries, villager == null ? null : villager.getVillagerData().type())) {
             return;
@@ -120,7 +121,7 @@ public final class RegistryTrades26_3 {
         ItemStack gives = trade.gives.create();
         int[] price = bounds(trade.wants.count().value());
         if (gives.is(Items.ENCHANTED_BOOK)) {
-            addBooks(trade, registries, entries, group, price);
+            addBooks(trade, registries, matchRegistries, entries, group, price);
             return;
         }
         if (gives.is(Items.EMERALD)) {
@@ -144,21 +145,21 @@ public final class RegistryTrades26_3 {
         }
     }
 
-    private static void addBooks(VillagerTrade trade, RegistryAccess registries, List<TradeEntry> entries,
-                                 String group, int[] price) {
-        trade.givenItemModifier.ifPresent(holder -> walk(holder.value(), registries, entries, group, price));
+    private static void addBooks(VillagerTrade trade, RegistryAccess registries, RegistryAccess matchRegistries,
+                                 List<TradeEntry> entries, String group, int[] price) {
+        trade.givenItemModifier.ifPresent(holder -> walk(holder.value(), registries, matchRegistries, entries, group, price));
     }
 
-    private static void walk(LootItemFunction function, RegistryAccess registries, List<TradeEntry> entries,
-                             String group, int[] price) {
+    private static void walk(LootItemFunction function, RegistryAccess registries, RegistryAccess matchRegistries,
+                             List<TradeEntry> entries, String group, int[] price) {
         if (function instanceof EnchantRandomlyFunction random) {
             HolderSet<Enchantment> options = random.options.orElseGet(() ->
                     registries.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(EnchantmentTags.TRADEABLE));
-            options.stream().forEach(holder -> RegistryTradeDetails.addRandomBooks(holder, entries, group));
+            options.stream().forEach(holder -> RegistryTradeDetails.addRandomBooks(holder, registries, matchRegistries, entries, group));
         } else if (function instanceof SetEnchantmentsFunction) {
-            RegistryTradeDetails.addFixedBooks(function, registries, entries, group, price);
+            RegistryTradeDetails.addFixedBooks(function, registries, matchRegistries, entries, group, price);
         } else if (function instanceof SequenceFunction sequence) {
-            sequence.functions.stream().forEach(holder -> walk(holder.value(), registries, entries, group, price));
+            sequence.functions.stream().forEach(holder -> walk(holder.value(), registries, matchRegistries, entries, group, price));
         }
     }
 
