@@ -212,34 +212,10 @@ public final class NeoForgeChannels {
     }
 
     //? if <1.20.4 {
+    private static final ConnectionAccessor<Connection> CONNECTION = new ConnectionAccessor<>(Connection.class);
+
     private static Connection connection(ServerPlayer player) {
-        Object listener = player.connection;
-        if (listener == null) {
-            return null;
-        }
-        Class<?> type = listener.getClass();
-        while (type != null && type != Object.class) {
-            try {
-                var method = type.getDeclaredMethod("getConnection");
-                if (Connection.class.isAssignableFrom(method.getReturnType())) {
-                    method.setAccessible(true);
-                    return (Connection) method.invoke(listener);
-                }
-            } catch (ReflectiveOperationException ignored) {
-                // This class has no getConnection. The field is the next candidate.
-            }
-            try {
-                var field = type.getDeclaredField("connection");
-                if (Connection.class.isAssignableFrom(field.getType())) {
-                    field.setAccessible(true);
-                    return (Connection) field.get(listener);
-                }
-            } catch (ReflectiveOperationException ignored) {
-                // Declared on a superclass.
-            }
-            type = type.getSuperclass();
-        }
-        return null;
+        return CONNECTION.get(player.connection);
     }
     //?}
 

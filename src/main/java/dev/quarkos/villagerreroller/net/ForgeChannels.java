@@ -184,35 +184,11 @@ public final class ForgeChannels {
         }
     }
 
+    private static final ConnectionAccessor<Connection> CONNECTION = new ConnectionAccessor<>(Connection.class);
+
     // getConnection() is public on 1.19.x. 1.20.1 hides the field, and 1.20.2+ moves it to the parent.
     private static Connection connection(ServerPlayer player) {
-        Object listener = player.connection;
-        if (listener == null) {
-            return null;
-        }
-        Class<?> type = listener.getClass();
-        while (type != null && type != Object.class) {
-            try {
-                var method = type.getDeclaredMethod("getConnection");
-                if (Connection.class.isAssignableFrom(method.getReturnType())) {
-                    method.setAccessible(true);
-                    return (Connection) method.invoke(listener);
-                }
-            } catch (ReflectiveOperationException ignored) {
-                // This class has no getConnection. The field is the next candidate.
-            }
-            try {
-                var field = type.getDeclaredField("connection");
-                if (Connection.class.isAssignableFrom(field.getType())) {
-                    field.setAccessible(true);
-                    return (Connection) field.get(listener);
-                }
-            } catch (ReflectiveOperationException ignored) {
-                // Declared on a superclass from 1.20.2 onward.
-            }
-            type = type.getSuperclass();
-        }
-        return null;
+        return CONNECTION.get(player.connection);
     }
 
     private static void dispatch(byte[] data, boolean serverSide, ServerPlayer sender) {
