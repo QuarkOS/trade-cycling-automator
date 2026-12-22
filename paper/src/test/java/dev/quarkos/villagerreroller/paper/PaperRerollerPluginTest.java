@@ -227,6 +227,103 @@ class PaperRerollerPluginTest {
         assertEquals(0, worldGetEntitiesCalls.get());
     }
 
+    @Test
+    void deniesRerollWhenActualXpIsZeroDespiteStaleTotalExperience() {
+        XpScenario scenario = runXpScenario("xp", 10, 0, 0.0f, 7, 100, 7);
+
+        assertEquals(1, scenario.replies.size());
+        assertEquals(7, scenario.replies.get(0).nonce());
+        assertEquals(RerollCodec.Deny.COST, scenario.replies.get(0).deny());
+        assertEquals(0, scenario.professionResets.get());
+        assertEquals(0, scenario.xpDeltaTotal.get());
+        assertEquals(0, scenario.giveExpCalls.get());
+    }
+
+    @Test
+    void handlesLevelZeroPartialProgressBarXp() {
+        // level=0, exp=0.5f, expToLevel=7 => round(3.5) = 4 actual XP points
+        XpScenario insufficient = runXpScenario("xp", 5, 0, 0.5f, 7, 100, 1);
+        assertEquals(1, insufficient.replies.size());
+        assertEquals(RerollCodec.Deny.COST, insufficient.replies.get(0).deny());
+        assertEquals(0, insufficient.professionResets.get());
+
+        XpScenario sufficient = runXpScenario("xp", 4, 0, 0.5f, 7, 0, 2);
+        assertEquals(1, sufficient.replies.size());
+        assertEquals(RerollCodec.Deny.OK, sufficient.replies.get(0).deny());
+        assertEquals(1, sufficient.professionResets.get());
+        assertEquals(-4, sufficient.xpDeltaTotal.get());
+    }
+
+    @Test
+    void handlesHighLevelXpCalculation() {
+        // level=32, exp=0.0f, expToLevel=127 => 4.5*32^2 - 162.5*32 + 2220 = 1628 XP
+        XpScenario insufficient = runXpScenario("xp", 1629, 32, 0.0f, 127, 99999, 3);
+        assertEquals(1, insufficient.replies.size());
+        assertEquals(RerollCodec.Deny.COST, insufficient.replies.get(0).deny());
+        assertEquals(0, insufficient.professionResets.get());
+
+        XpScenario sufficient = runXpScenario("xp", 1628, 32, 0.0f, 127, 0, 4);
+        assertEquals(1, sufficient.replies.size());
+        assertEquals(RerollCodec.Deny.OK, sufficient.replies.get(0).deny());
+        assertEquals(1, sufficient.professionResets.get());
+        assertEquals(-1628, sufficient.xpDeltaTotal.get());
+    }
+
+    @Test
+    void zeroAndNegativeCostAmountShortCircuitToFree() {
+        XpScenario zeroCost = runXpScenario("xp", 0, 0, 0.0f, 7, 0, 5);
+        assertEquals(1, zeroCost.replies.size());
+        assertEquals(RerollCodec.Deny.OK, zeroCost.replies.get(0).deny());
+        assertEquals(1, zeroCost.professionResets.get());
+        assertEquals(0, zeroCost.giveExpCalls.get());
+
+        XpScenario negativeCost = runXpScenario("xp", -5, 0, 0.0f, 7, 0, 6);
+        assertEquals(1, negativeCost.replies.size());
+        assertEquals(RerollCodec.Deny.OK, negativeCost.replies.get(0).deny());
+        assertEquals(1, negativeCost.professionResets.get());
+        assertEquals(0, negativeCost.giveExpCalls.get());
+    }
+
+    private record XpScenario(
+            List<RerollCodec.Result> replies,
+            AtomicInteger professionResets,
+            AtomicInteger xpDeltaTotal,
+            AtomicInteger giveExpCalls) {
+    }
+
+    private XpScenario runXpScenario(
+            String cost,
+            int costAmount,
+            int level,
+            float expProgress,
+            int expToLevel,
+            int staleTotalExperience,
+            int nonce) {
+        Harness harness = createHarness();
+        harness.plugin.getConfig().set("cost", cost);
+        harness.plugin.getConfig().set("costAmount", costAmount);
+
+        AtomicInteger worldGetEntitiesCalls = new AtomicInteger();
+        AtomicLong tick = new AtomicLong(700L);
+        World world = proxyWorld(worldGetEntitiesCalls, tick);
+        AtomicInteger professionResets = new AtomicInteger();
+        Villager villager = proxyVillager(42, true, world, new Location(world, 1, 64, 0), professionResets);
+        MerchantInventory merchantInventory = proxyMerchantInventory(villager);
+        List<RerollCodec.Result> replies = new ArrayList<>();
+        AtomicInteger xpDeltaTotal = new AtomicInteger();
+        AtomicInteger giveExpCalls = new AtomicInteger();
+        Player player = proxyPlayer(
+                UUID.randomUUID(), "XpTester", world, true,
+                simpleView(merchantInventory), replies, new Location(world, 0, 64, 0),
+                level, expProgress, expToLevel, staleTotalExperience, xpDeltaTotal, giveExpCalls);
+
+        byte[] packet = RerollCodec.request(new RerollCodec.Request(42, nonce));
+        harness.listener.onPluginMessageReceived(RerollCodec.CHANNEL, player, packet);
+
+        assertEquals(0, worldGetEntitiesCalls.get());
+        return new XpScenario(replies, professionResets, xpDeltaTotal, giveExpCalls);
+    }
+
     private record Harness(JavaPlugin plugin, PluginMessageListener listener, AtomicBoolean scheduledTask) {
         @SuppressWarnings("deprecation")
         void quit(Player player) {
@@ -420,6 +517,15 @@ class PaperRerollerPluginTest {
     }
 
     private static Villager proxyVillager(int entityId, boolean valid, World world, Location location) {
+        return proxyVillager(entityId, valid, world, location, new AtomicInteger());
+    }
+
+    private static Villager proxyVillager(
+            int entityId,
+            boolean valid,
+            World world,
+            Location location,
+            AtomicInteger professionResets) {
         AtomicReference<Villager.Profession> profession = new AtomicReference<>(Villager.Profession.LIBRARIAN);
         AtomicReference<Villager.Type> type = new AtomicReference<>(Villager.Type.PLAINS);
         AtomicInteger level = new AtomicInteger(1);
@@ -439,7 +545,9 @@ class PaperRerollerPluginTest {
                     case "setProfession" -> {
                         Villager.Profession next = (Villager.Profession) args[0];
                         profession.set(next);
-                        if (next != Villager.Profession.NONE) {
+                        if (next == Villager.Profession.NONE) {
+                            professionResets.incrementAndGet();
+                        } else {
                             recipes.set(List.of(new MerchantRecipe(new ItemStack(org.bukkit.Material.BOOK), 0, 12, false)));
                         }
                         yield null;
@@ -480,6 +588,25 @@ class PaperRerollerPluginTest {
             InventoryView openInventory,
             List<RerollCodec.Result> replies,
             Location location) {
+        return proxyPlayer(
+                uuid, name, world, hasPermission, openInventory, replies, location,
+                0, 0.0f, 7, 0, new AtomicInteger(), new AtomicInteger());
+    }
+
+    private static Player proxyPlayer(
+            UUID uuid,
+            String name,
+            World world,
+            boolean hasPermission,
+            InventoryView openInventory,
+            List<RerollCodec.Result> replies,
+            Location location,
+            int level,
+            float expProgress,
+            int expToLevel,
+            int staleTotalExperience,
+            AtomicInteger xpDeltaTotal,
+            AtomicInteger giveExpCalls) {
         PlayerInventory inventory = (PlayerInventory) Proxy.newProxyInstance(
                 PlayerInventory.class.getClassLoader(),
                 new Class<?>[] { PlayerInventory.class },
@@ -502,7 +629,15 @@ class PaperRerollerPluginTest {
                     case "hasPermission" -> hasPermission;
                     case "getOpenInventory" -> openInventory;
                     case "getInventory" -> inventory;
-                    case "getTotalExperience" -> 0;
+                    case "getLevel" -> level;
+                    case "getExp" -> expProgress;
+                    case "getExpToLevel" -> expToLevel;
+                    case "getTotalExperience" -> staleTotalExperience;
+                    case "giveExp" -> {
+                        giveExpCalls.incrementAndGet();
+                        xpDeltaTotal.addAndGet((Integer) args[0]);
+                        yield null;
+                    }
                     case "getListeningPluginChannels" -> Set.of(RerollCodec.CHANNEL);
                     case "sendPluginMessage" -> {
                         if (args.length == 3 && args[2] instanceof byte[] payload) {

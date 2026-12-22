@@ -143,7 +143,8 @@ public final class PaperRerollerPlugin extends JavaPlugin implements Listener {
         if (RerollRules.locked(freshOnly(), villager.getVillagerLevel(), villager.getVillagerExperience(), used)) {
             return RerollCodec.Deny.LOCKED;
         }
-        if (!RerollRules.canAfford(costKind(), costAmount(), countEmeralds(player), player.getTotalExperience())) {
+        int xp = RerollRules.totalXp(player.getLevel(), player.getExp(), player.getExpToLevel());
+        if (!RerollRules.canAfford(costKind(), costAmount(), countEmeralds(player), xp)) {
             return RerollCodec.Deny.COST;
         }
         return RerollCodec.Deny.OK;
