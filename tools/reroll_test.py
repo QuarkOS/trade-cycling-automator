@@ -86,10 +86,11 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as error:
         print(error, file=sys.stderr)
         return 1
+    jar_index = None if args.client_jar else validate.index_release_jars()
     for spec in selected:
         if spec.get("installError"):
             continue
-        jar = Path(args.client_jar) if args.client_jar else validate.find_release_jar(spec)
+        jar = Path(args.client_jar) if args.client_jar else validate.find_release_jar(spec, jar_index)
         if jar is None or not jar.is_file():
             spec["installError"] = "release jar was not built"
             continue
