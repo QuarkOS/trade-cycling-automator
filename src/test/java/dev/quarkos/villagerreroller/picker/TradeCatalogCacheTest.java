@@ -4,6 +4,7 @@ import dev.quarkos.villagerreroller.odds.TradeOdds;
 import org.junit.jupiter.api.Test;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -207,6 +208,40 @@ class TradeCatalogCacheTest {
         // Directly invoke matcher check on non-null sentinel via identifies is guarded by offer != null,
         // so verify unique ID count guarantees each unique trade ID appears at most once.
         assertEquals(4, merged.size());
+    }
+
+    @Test
+    void deduplicateCatalogClampsOutOfRangeTraderLevels() {
+        List<Integer> largeTiers = new ArrayList<>();
+        VillagerRosterClient.deduplicateCatalog(100_000, tier -> {
+            assertTrue(largeTiers.size() < 5, "must not exceed 5 tiers for large traderLevel");
+            largeTiers.add(tier);
+            return List.of(dummy("tier:" + tier, "Tier " + tier));
+        });
+        assertEquals(List.of(1, 2, 3, 4, 5), largeTiers);
+
+        List<Integer> maxIntTiers = new ArrayList<>();
+        List<TradeEntry> maxIntResult = VillagerRosterClient.deduplicateCatalog(Integer.MAX_VALUE, tier -> {
+            assertTrue(maxIntTiers.size() < 5, "must not overflow or exceed 5 tiers for Integer.MAX_VALUE");
+            maxIntTiers.add(tier);
+            return List.of(dummy("tier:" + tier, "Tier " + tier));
+        });
+        assertEquals(List.of(1, 2, 3, 4, 5), maxIntTiers);
+        assertEquals(5, maxIntResult.size());
+
+        List<Integer> zeroTiers = new ArrayList<>();
+        VillagerRosterClient.deduplicateCatalog(0, tier -> {
+            zeroTiers.add(tier);
+            return List.of(dummy("tier:" + tier, "Tier " + tier));
+        });
+        assertEquals(List.of(1), zeroTiers);
+
+        List<Integer> minIntTiers = new ArrayList<>();
+        VillagerRosterClient.deduplicateCatalog(Integer.MIN_VALUE, tier -> {
+            minIntTiers.add(tier);
+            return List.of(dummy("tier:" + tier, "Tier " + tier));
+        });
+        assertEquals(List.of(1), minIntTiers);
     }
 
     //? if >=1.21 && <26.1 {
