@@ -87,7 +87,7 @@ public final class VillagerRosterClient {
         if (TradeHall.isActive() || JobSiteReroller.isRunning()) {
             return;
         }
-        int traderLevel = Math.max(1, menu.getTraderLevel());
+        int traderLevel = TradeCatalogCache.clampTier(menu.getTraderLevel());
         BlockPos job = JobSiteFinder.find(client, villager);
         if (job == null) {
             job = villager.blockPosition();
@@ -135,7 +135,7 @@ public final class VillagerRosterClient {
 
     /** Merges unlocked tiers 1..traderLevel keeping the first appearance of each trade id. */
     static List<TradeEntry> deduplicateCatalog(int traderLevel, IntFunction<List<TradeEntry>> tierCatalog) {
-        int maxTier = Math.max(1, traderLevel);
+        int maxTier = TradeCatalogCache.clampTier(traderLevel);
         Map<String, TradeEntry> unique = new LinkedHashMap<>();
         for (int tier = 1; tier <= maxTier; tier++) {
             for (TradeEntry entry : tierCatalog.apply(tier)) {
