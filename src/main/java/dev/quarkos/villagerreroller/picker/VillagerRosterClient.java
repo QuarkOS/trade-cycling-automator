@@ -25,7 +25,12 @@ import java.util.function.IntFunction;
  * Reads the open trade screen into {@link VillagerRoster} and writes the config file.
  */
 public final class VillagerRosterClient {
+    static final long SAVE_DEBOUNCE_MILLIS = 5_000L;
+    private static final Object SAVE_LOCK = new Object();
     private static VillagerRoster roster;
+    private static boolean dirty;
+    private static long nextSaveAtMillis;
+    private static boolean shutdownHookRegistered;
 
     private VillagerRosterClient() {
     }
@@ -38,13 +43,68 @@ public final class VillagerRosterClient {
     }
 
     public static void reload() {
-        roster = VillagerRoster.load(VillagerRosterFiles.configFile());
+        synchronized (SAVE_LOCK) {
+            dirty = false;
+            nextSaveAtMillis = 0L;
+            roster = VillagerRoster.load(VillagerRosterFiles.configFile());
+        }
     }
 
     /** Test hook. Replaces the in-memory roster and writes it. */
     public static void replace(VillagerRoster loaded) {
-        roster = loaded == null ? new VillagerRoster() : loaded;
-        roster.save(VillagerRosterFiles.configFile());
+        synchronized (SAVE_LOCK) {
+            roster = loaded == null ? new VillagerRoster() : loaded;
+            dirty = false;
+            nextSaveAtMillis = 0L;
+            roster.save(VillagerRosterFiles.configFile());
+        }
+    }
+
+    public static void tick() {
+        tick(System.currentTimeMillis());
+    }
+
+    static void tick(long nowMillis) {
+        boolean shouldFlush;
+        synchronized (SAVE_LOCK) {
+            shouldFlush = dirty && nowMillis >= nextSaveAtMillis;
+        }
+        if (shouldFlush) {
+            flushPendingSave();
+        }
+    }
+
+    public static void flushPendingSave() {
+        synchronized (SAVE_LOCK) {
+            if (!dirty || roster == null) {
+                return;
+            }
+            dirty = false;
+            nextSaveAtMillis = 0L;
+            roster.save(VillagerRosterFiles.configFile());
+        }
+    }
+
+    private static void markDirty() {
+        synchronized (SAVE_LOCK) {
+            registerShutdownHook();
+            if (!dirty) {
+                dirty = true;
+                nextSaveAtMillis = System.currentTimeMillis() + SAVE_DEBOUNCE_MILLIS;
+            }
+        }
+    }
+
+    private static void registerShutdownHook() {
+        if (shutdownHookRegistered) {
+            return;
+        }
+        shutdownHookRegistered = true;
+        try {
+            Runtime.getRuntime().addShutdownHook(new Thread(VillagerRosterClient::flushPendingSave, "villager-roster-flush"));
+        } catch (IllegalStateException | SecurityException ignored) {
+            // Shutdown already in progress or hooks restricted.
+        }
     }
 
     public static String currentWorldKey(Minecraft client) {
@@ -93,7 +153,7 @@ public final class VillagerRosterClient {
             job = villager.blockPosition();
         }
         String name = villager.hasCustomName() && villager.getCustomName() != null
-                ? villager.getCustomName().getString()
+                ? VillagerRoster.clampText(villager.getCustomName().getString())
                 : "";
         VillagerRoster.Entry entry = new VillagerRoster.Entry(
                 villager.getUUID().toString(),
@@ -108,8 +168,9 @@ public final class VillagerRosterClient {
                 captureOffers(client, villager, menu)
         );
         VillagerRoster stored = roster();
-        stored.upsert(currentWorldKey(client), entry);
-        stored.save(VillagerRosterFiles.configFile());
+        if (stored.upsert(currentWorldKey(client), entry)) {
+            markDirty();
+        }
     }
 
     /** Copies offers sent for this merchant screen. Unopened villagers do not sync their offers. */
@@ -121,6 +182,9 @@ public final class VillagerRosterClient {
                 tier -> TradeCatalog.list(client.level, villager, tier));
         List<VillagerRoster.LockedOffer> trades = new ArrayList<>();
         for (MerchantOffer offer : menu.getOffers()) {
+            if (trades.size() >= VillagerRoster.MAX_OFFERS_PER_ENTRY) {
+                break;
+            }
             TradeEntry match = null;
             for (TradeEntry entry : catalog) {
                 if (entry.identifies(offer)) {
@@ -179,7 +243,7 @@ public final class VillagerRosterClient {
         }
         int removed = roster().removeAll(world, drop);
         if (removed > 0) {
-            roster().save(VillagerRosterFiles.configFile());
+            saveNow();
         }
         return removed;
     }
@@ -197,7 +261,15 @@ public final class VillagerRosterClient {
 
     public static void clearWorld(Minecraft client) {
         roster().clearWorld(currentWorldKey(client));
-        roster().save(VillagerRosterFiles.configFile());
+        saveNow();
+    }
+
+    private static void saveNow() {
+        synchronized (SAVE_LOCK) {
+            dirty = false;
+            nextSaveAtMillis = 0L;
+            roster().save(VillagerRosterFiles.configFile());
+        }
     }
 
     private static VillagerRoster.LockedOffer locked(MerchantOffer offer, TradeEntry match) {
@@ -233,11 +305,11 @@ public final class VillagerRosterClient {
             display = traded.getHoverName().getString();
         }
         return new VillagerRoster.LockedOffer(
-                tradeId,
-                display,
-                enchantmentId,
+                VillagerRoster.clampText(tradeId),
+                VillagerRoster.clampText(display),
+                VillagerRoster.clampText(enchantmentId),
                 enchantmentLevel,
-                TradeEntry.itemId(traded.getItem()),
+                VillagerRoster.clampText(TradeEntry.itemId(traded.getItem())),
                 count,
                 effective,
                 effective,

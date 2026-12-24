@@ -26,6 +26,11 @@ import java.util.function.Function;
  * {@code config/villager_reroller-villagers.json}.
  */
 public final class VillagerRoster {
+    public static final int MAX_ENTRIES_PER_WORLD = 512;
+    public static final int MAX_OFFERS_PER_ENTRY = 64;
+    public static final int MAX_STRING_LENGTH = 256;
+    public static final long MAX_FILE_BYTES = 4L * 1024L * 1024L;
+
     static final int VERSION = 1;
     private static final Logger LOGGER = LoggerFactory.getLogger("villager_reroller");
     private static final String[] ROMAN = {"", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"};
@@ -85,6 +90,11 @@ public final class VillagerRoster {
         }
         String text;
         try {
+            long size = Files.size(path);
+            if (size > MAX_FILE_BYTES) {
+                LOGGER.error("Villager file {} is too large ({} bytes, max {})", path, size, MAX_FILE_BYTES);
+                return unreadable();
+            }
             text = Files.readString(path);
         } catch (IOException e) {
             LOGGER.error("Could not read {}", path, e);
@@ -121,7 +131,13 @@ public final class VillagerRoster {
                     entries.add(entry(element.getAsJsonObject()));
                 }
                 entries.sort((left, right) -> Long.compare(left.updatedAt, right.updatedAt));
-                roster.worlds.put(world.getKey(), entries);
+                if (entries.size() > MAX_ENTRIES_PER_WORLD) {
+                    entries = new ArrayList<>(entries.subList(entries.size() - MAX_ENTRIES_PER_WORLD, entries.size()));
+                }
+                String worldKey = clampText(world.getKey());
+                if (!worldKey.isEmpty()) {
+                    roster.worlds.put(worldKey, entries);
+                }
             }
             return roster;
         } catch (RuntimeException e) {
@@ -159,33 +175,122 @@ public final class VillagerRoster {
     /**
      * Inserts or replaces a villager. The first lock time is kept so the list
      * stays in the order the player recorded them.
+     *
+     * @return {@code true} if the roster changed, {@code false} if ignored or unchanged.
      */
-    public void upsert(String worldKey, Entry entry) {
+    public boolean upsert(String worldKey, Entry entry) {
         if (!readable || worldKey == null || worldKey.isEmpty() || entry == null || entry.uuid == null || entry.uuid.isEmpty()) {
-            return;
+            return false;
         }
-        List<Entry> list = worlds.computeIfAbsent(worldKey, key -> new ArrayList<>());
+        String key = clampText(worldKey);
+        Entry sanitized = sanitizeEntry(entry);
+        if (key.isEmpty() || sanitized.uuid.isEmpty()) {
+            return false;
+        }
+        List<Entry> list = worlds.computeIfAbsent(key, ignored -> new ArrayList<>());
         for (int i = 0; i < list.size(); i++) {
-            if (entry.uuid.equals(list.get(i).uuid)) {
+            if (sanitized.uuid.equals(list.get(i).uuid)) {
                 Entry previous = list.get(i);
-                list.set(i, new Entry(
-                        entry.uuid,
-                        entry.dimension,
-                        entry.x,
-                        entry.y,
-                        entry.z,
-                        entry.customName,
-                        entry.profession,
-                        entry.level,
+                Entry merged = new Entry(
+                        sanitized.uuid,
+                        sanitized.dimension,
+                        sanitized.x,
+                        sanitized.y,
+                        sanitized.z,
+                        sanitized.customName,
+                        sanitized.profession,
+                        sanitized.level,
                         previous.updatedAt,
-                        entry.trades
-                ));
+                        sanitized.trades
+                );
+                if (previous.equals(merged)) {
+                    return false;
+                }
+                list.set(i, merged);
                 version++;
-                return;
+                return true;
             }
         }
-        list.add(entry);
+        while (list.size() >= MAX_ENTRIES_PER_WORLD) {
+            list.remove(oldestIndex(list));
+        }
+        list.add(sanitized);
         version++;
+        return true;
+    }
+
+    public static String clampText(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        if (value.length() <= MAX_STRING_LENGTH) {
+            return value;
+        }
+        int end = MAX_STRING_LENGTH;
+        if (Character.isHighSurrogate(value.charAt(end - 1))) {
+            end--;
+        }
+        return value.substring(0, end);
+    }
+
+    private static Entry sanitizeEntry(Entry entry) {
+        return new Entry(
+                clampText(entry.uuid),
+                clampText(entry.dimension),
+                entry.x,
+                entry.y,
+                entry.z,
+                clampText(entry.customName),
+                clampText(entry.profession),
+                entry.level,
+                entry.updatedAt,
+                sanitizeTrades(entry.trades)
+        );
+    }
+
+    private static List<LockedOffer> sanitizeTrades(List<LockedOffer> trades) {
+        if (trades == null || trades.isEmpty()) {
+            return List.of();
+        }
+        int limit = Math.min(trades.size(), MAX_OFFERS_PER_ENTRY);
+        List<LockedOffer> sanitized = new ArrayList<>(limit);
+        for (LockedOffer offer : trades) {
+            if (offer == null) {
+                continue;
+            }
+            sanitized.add(sanitizeOffer(offer));
+            if (sanitized.size() >= MAX_OFFERS_PER_ENTRY) {
+                break;
+            }
+        }
+        return List.copyOf(sanitized);
+    }
+
+    private static LockedOffer sanitizeOffer(LockedOffer offer) {
+        return new LockedOffer(
+                clampText(offer.tradeId),
+                clampText(offer.displayName),
+                clampText(offer.enchantmentId),
+                offer.enchantmentLevel,
+                clampText(offer.itemId),
+                offer.itemCount,
+                offer.emeraldCost,
+                offer.effectiveCost,
+                offer.paysEmeralds
+        );
+    }
+
+    private static int oldestIndex(List<Entry> list) {
+        int oldest = 0;
+        long oldestTime = list.get(0).updatedAt;
+        for (int i = 1; i < list.size(); i++) {
+            long time = list.get(i).updatedAt;
+            if (time < oldestTime) {
+                oldestTime = time;
+                oldest = i;
+            }
+        }
+        return oldest;
     }
 
     public boolean remove(String worldKey, String uuid) {
@@ -464,19 +569,22 @@ public final class VillagerRoster {
         JsonElement tradesElement = object.get("trades");
         if (tradesElement != null && tradesElement.isJsonArray()) {
             for (JsonElement element : tradesElement.getAsJsonArray()) {
+                if (trades.size() >= MAX_OFFERS_PER_ENTRY) {
+                    break;
+                }
                 if (element.isJsonObject()) {
                     trades.add(offer(element.getAsJsonObject()));
                 }
             }
         }
         return new Entry(
-                text(object, "uuid"),
-                text(object, "dimension"),
+                clampText(text(object, "uuid")),
+                clampText(text(object, "dimension")),
                 number(object, "x"),
                 number(object, "y"),
                 number(object, "z"),
-                text(object, "customName"),
-                text(object, "profession"),
+                clampText(text(object, "customName")),
+                clampText(text(object, "profession")),
                 number(object, "level"),
                 object.has("updatedAt") ? object.get("updatedAt").getAsLong() : 0L,
                 List.copyOf(trades)
@@ -485,11 +593,11 @@ public final class VillagerRoster {
 
     private static LockedOffer offer(JsonObject object) {
         return new LockedOffer(
-                text(object, "tradeId"),
-                text(object, "displayName"),
-                text(object, "enchantmentId"),
+                clampText(text(object, "tradeId")),
+                clampText(text(object, "displayName")),
+                clampText(text(object, "enchantmentId")),
                 number(object, "enchantmentLevel"),
-                text(object, "itemId"),
+                clampText(text(object, "itemId")),
                 number(object, "itemCount"),
                 number(object, "emeraldCost"),
                 number(object, "effectiveCost"),
