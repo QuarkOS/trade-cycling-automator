@@ -82,16 +82,28 @@ public final class ServerRerollClient {
     public static void accept(byte[] data) {
         Object decoded = RerollCodec.decode(data);
         if (decoded instanceof RerollCodec.Hello hello) {
+            boolean firstHello = helloGeneration != generation;
             helloGeneration = generation;
             cooldownTicks = Math.max(1, hello.cooldownTicks());
-            LOGGER.info(
-                    "villager_reroller server capability {} costKind={} amount={} cooldown={} freshOnly={} maxDistanceMilli={}",
-                    RerollCodec.CHANNEL,
-                    hello.costKind(),
-                    hello.costAmount(),
-                    hello.cooldownTicks(),
-                    hello.freshOnly(),
-                    hello.maxDistanceMilli());
+            if (firstHello) {
+                LOGGER.info(
+                        "villager_reroller server capability {} costKind={} amount={} cooldown={} freshOnly={} maxDistanceMilli={}",
+                        RerollCodec.CHANNEL,
+                        hello.costKind(),
+                        hello.costAmount(),
+                        hello.cooldownTicks(),
+                        hello.freshOnly(),
+                        hello.maxDistanceMilli());
+            } else {
+                LOGGER.debug(
+                        "villager_reroller server capability {} costKind={} amount={} cooldown={} freshOnly={} maxDistanceMilli={}",
+                        RerollCodec.CHANNEL,
+                        hello.costKind(),
+                        hello.costAmount(),
+                        hello.cooldownTicks(),
+                        hello.freshOnly(),
+                        hello.maxDistanceMilli());
+            }
             return;
         }
         if (!available() || !(decoded instanceof RerollCodec.Result result) || result.nonce() != nonce) {
@@ -115,6 +127,10 @@ public final class ServerRerollClient {
 
     public static boolean available() {
         return helloGeneration == generation;
+    }
+
+    static int cooldownTicks() {
+        return cooldownTicks;
     }
 
     public static boolean isRunning() {
