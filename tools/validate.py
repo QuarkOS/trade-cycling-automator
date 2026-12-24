@@ -84,8 +84,9 @@ def main(argv: list[str] | None = None) -> int:
             subprocess.run([str(ROOT / "gradlew"), "--stop"], cwd=ROOT, check=False)
     rows = []
     missing = False
+    jar_index = index_release_jars()
     for spec in selected:
-        jar = find_release_jar(spec)
+        jar = find_release_jar(spec, jar_index)
         if jar is None:
             missing = True
             print(f"missing jar for {spec['version']} {spec['loader']}", file=sys.stderr)
@@ -271,19 +272,37 @@ def gradle_assemble(selected: list[dict], vcs: str) -> None:
         raise SystemExit(f"gradle exited {completed.returncode}")
 
 
-def find_release_jar(spec: dict) -> Path | None:
+def index_release_jars(root: Path = ROOT) -> dict[str, Path]:
+    index: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        if current.name == "build":
+            dirnames[:] = [name for name in dirnames if name == "libs"]
+        else:
+            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+        rel_parts = current.relative_to(root).parts
+        if not any(
+            rel_parts[i] == "build" and rel_parts[i + 1] == "libs"
+            for i in range(len(rel_parts) - 1)
+        ):
+            continue
+        for filename in filenames:
+            if not filename.endswith(".jar") or filename.startswith("."):
+                continue
+            path = current / filename
+            if path.is_symlink():
+                continue
+            existing = index.get(filename)
+            if existing is None or (len(path.parts), str(path)) < (len(existing.parts), str(existing)):
+                index[filename] = path
+    return index
+
+
+def find_release_jar(spec: dict, jar_index: dict[str, Path] | None = None) -> Path | None:
     name = f"villager_reroller-{spec['loader']}-{MOD_VERSION}+{spec['version']}.jar"
-    matches = []
-    for path in ROOT.rglob(name):
-        posix = path.as_posix()
-        if "/build/libs/" not in posix:
-            continue
-        if any(part.startswith(".") for part in path.parts):
-            continue
-        matches.append(path)
-    if not matches:
-        return None
-    return sorted(matches, key=lambda path: (len(path.parts), str(path)))[0]
+    if jar_index is None:
+        jar_index = index_release_jars()
+    return jar_index.get(name)
 
 
 def sha256(path: Path) -> str:
@@ -1111,6 +1130,54 @@ def self_test() -> None:
         by_key = {(row["version"], row["loader"]): row for row in kept["results"]}
         assert by_key[("1.19", "fabric")]["sha256"] == "old"
         assert by_key[("1.21.1", "fabric")]["sha256"] == "new"
+
+        jar_root = Path(tmp) / "repo"
+        fabric_name = f"villager_reroller-fabric-{MOD_VERSION}+1.21.11.jar"
+        forge_name = f"villager_reroller-forge-{MOD_VERSION}+1.21.1.jar"
+        neo_name = f"villager_reroller-neoforge-{MOD_VERSION}+1.21.1.jar"
+        tie_name = f"villager_reroller-fabric-{MOD_VERSION}+1.20.1.jar"
+
+        shallow_fabric = jar_root / "build" / "libs" / fabric_name
+        deep_fabric = jar_root / "versions" / "1.21.11" / "build" / "libs" / fabric_name
+        forge_jar = jar_root / "forge" / "1.21.1" / "build" / "libs" / forge_name
+        neo_jar = jar_root / "neoforge" / "versions" / "1.21.1" / "build" / "libs" / neo_name
+        tie_b = jar_root / "b" / "build" / "libs" / tie_name
+        tie_a = jar_root / "a" / "build" / "libs" / tie_name
+
+        pruned_paths = [
+            jar_root / ".git" / "build" / "libs" / f"villager_reroller-fabric-{MOD_VERSION}+1.19.jar",
+            jar_root / ".gradle" / "build" / "libs" / f"villager_reroller-fabric-{MOD_VERSION}+1.19.4.jar",
+            jar_root / "build" / "validation-minecraft" / "build" / "libs" / f"villager_reroller-forge-{MOD_VERSION}+1.19.jar",
+            jar_root / "build" / "reroll-servers" / "build" / "libs" / f"villager_reroller-forge-{MOD_VERSION}+1.19.4.jar",
+            jar_root / "build" / "tmp" / "build" / "libs" / f"villager_reroller-neoforge-{MOD_VERSION}+1.20.2.jar",
+            jar_root / "libs" / f"villager_reroller-fabric-{MOD_VERSION}+1.20.4.jar",
+            jar_root / "build" / "libs" / f".villager_reroller-fabric-{MOD_VERSION}+1.20.6.jar",
+        ]
+        for jar_path in [shallow_fabric, deep_fabric, forge_jar, neo_jar, tie_b, tie_a, *pruned_paths]:
+            jar_path.parent.mkdir(parents=True, exist_ok=True)
+            jar_path.write_bytes(b"jar")
+
+        symlink_jar = jar_root / "build" / "libs" / f"villager_reroller-fabric-{MOD_VERSION}+26.3.jar"
+        symlink_jar.symlink_to(shallow_fabric)
+        symlink_dir_target = Path(tmp) / "outside_libs"
+        symlink_dir_target.mkdir()
+        (symlink_dir_target / f"villager_reroller-forge-{MOD_VERSION}+26.3.jar").write_bytes(b"jar")
+        (jar_root / "build" / "libs" / "linked").symlink_to(symlink_dir_target)
+
+        jar_index = index_release_jars(jar_root)
+        assert find_release_jar({"loader": "fabric", "version": "1.21.11"}, jar_index) == shallow_fabric
+        assert find_release_jar({"loader": "forge", "version": "1.21.1"}, jar_index) == forge_jar
+        assert find_release_jar({"loader": "neoforge", "version": "1.21.1"}, jar_index) == neo_jar
+        assert find_release_jar({"loader": "fabric", "version": "1.20.1"}, jar_index) == tie_a
+        assert find_release_jar({"loader": "fabric", "version": "1.19"}, jar_index) is None
+        assert find_release_jar({"loader": "fabric", "version": "1.19.4"}, jar_index) is None
+        assert find_release_jar({"loader": "forge", "version": "1.19"}, jar_index) is None
+        assert find_release_jar({"loader": "forge", "version": "1.19.4"}, jar_index) is None
+        assert find_release_jar({"loader": "neoforge", "version": "1.20.2"}, jar_index) is None
+        assert find_release_jar({"loader": "fabric", "version": "1.20.4"}, jar_index) is None
+        assert find_release_jar({"loader": "fabric", "version": "26.3"}, jar_index) is None
+        assert find_release_jar({"loader": "forge", "version": "26.3"}, jar_index) is None
+        assert find_release_jar({"loader": "fabric", "version": "1.21.11"}, {}) is None
     hard = classify_log(
         "villager_reroller harness check mod-loaded\n"
         "1.21.1 client harness failed: name reaches the price at offset 3",
