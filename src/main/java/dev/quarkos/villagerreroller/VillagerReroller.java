@@ -75,6 +75,9 @@ public final class VillagerReroller implements ClientModInitializer {
     public static void onClientTick(Minecraft client) {
         if (client != null && client.level == null) {
             dev.quarkos.villagerreroller.picker.TradeCatalog.clearCache();
+            dev.quarkos.villagerreroller.picker.VillagerRosterClient.flushPendingSave();
+        } else if (client != null) {
+            dev.quarkos.villagerreroller.picker.VillagerRosterClient.tick();
         }
         // Every release jar keeps this call. start() returns immediately unless
         // -Dvillager_reroller.harness=true, which is how tools/validate drives the jar.

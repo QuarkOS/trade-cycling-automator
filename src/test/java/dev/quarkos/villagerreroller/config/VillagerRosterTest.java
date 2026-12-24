@@ -303,6 +303,167 @@ class VillagerRosterTest {
         assertEquals(expected, actual);
     }
 
+    @Test
+    void upsertCapsOffersAndTruncatesStringsAcrossSaveAndReload() throws Exception {
+        Path dir = Files.createTempDirectory("villager-roster-bounds");
+        Path file = dir.resolve(VillagerRosterFiles.FILE_NAME);
+        String worldKey = "remote:test.example:25565";
+        String longName = "A".repeat(4096);
+        String longDisplay = "B".repeat(1024);
+        String longDimension = "minecraft:" + "d".repeat(512);
+        String longProfession = "minecraft:" + "p".repeat(512);
+        String longTradeId = "buy:minecraft:" + "t".repeat(512);
+        String longEnchantId = "minecraft:" + "e".repeat(512);
+        String longItemId = "minecraft:" + "i".repeat(512);
+
+        List<VillagerRoster.LockedOffer> offers = new ArrayList<>();
+        for (int i = 0; i < 256; i++) {
+            offers.add(new VillagerRoster.LockedOffer(
+                    longTradeId + ":" + i,
+                    longDisplay + i,
+                    longEnchantId,
+                    1,
+                    longItemId,
+                    1,
+                    10,
+                    10,
+                    true));
+        }
+
+        VillagerRoster roster = new VillagerRoster();
+        assertTrue(roster.upsert(worldKey, new VillagerRoster.Entry(
+                "uuid-1", longDimension, 1, 64, 2, longName, longProfession, 5, 1000L, offers)));
+        assertTrue(roster.save(file));
+
+        VillagerRoster reloaded = VillagerRoster.load(file);
+        assertTrue(reloaded.readable());
+        List<VillagerRoster.Entry> entries = reloaded.entries(worldKey);
+        assertEquals(1, entries.size());
+
+        VillagerRoster.Entry saved = entries.get(0);
+        assertTrue(saved.customName().length() <= VillagerRoster.MAX_STRING_LENGTH);
+        assertTrue(saved.dimension().length() <= VillagerRoster.MAX_STRING_LENGTH);
+        assertTrue(saved.profession().length() <= VillagerRoster.MAX_STRING_LENGTH);
+        assertEquals(VillagerRoster.MAX_OFFERS_PER_ENTRY, saved.trades().size());
+
+        VillagerRoster.LockedOffer savedOffer = saved.trades().get(0);
+        assertTrue(savedOffer.displayName().length() <= VillagerRoster.MAX_STRING_LENGTH);
+        assertTrue(savedOffer.tradeId().length() <= VillagerRoster.MAX_STRING_LENGTH);
+        assertTrue(savedOffer.enchantmentId().length() <= VillagerRoster.MAX_STRING_LENGTH);
+        assertTrue(savedOffer.itemId().length() <= VillagerRoster.MAX_STRING_LENGTH);
+
+        // Surrogate pair straddling MAX_STRING_LENGTH is not split.
+        String withSurrogateAtBoundary = "x".repeat(VillagerRoster.MAX_STRING_LENGTH - 1) + "\uD83D\uDE00";
+        String clamped = VillagerRoster.clampText(withSurrogateAtBoundary);
+        assertEquals(VillagerRoster.MAX_STRING_LENGTH - 1, clamped.length());
+    }
+
+    @Test
+    void upsertCapsEntriesPerWorldAndEvictsOldest() {
+        String worldKey = "remote:test.example:25565";
+        VillagerRoster bulkRoster = new VillagerRoster();
+        for (int i = 0; i < 2500; i++) {
+            assertTrue(bulkRoster.upsert(worldKey, entry("uuid-" + i, "Villager " + i, 2, i + 1L,
+                    offer("enchant:minecraft:mending:1", "Mending I", 10))));
+        }
+
+        assertEquals(VillagerRoster.MAX_ENTRIES_PER_WORLD, bulkRoster.count(worldKey));
+        List<VillagerRoster.Entry> entries = bulkRoster.entries(worldKey);
+        int firstKept = 2500 - VillagerRoster.MAX_ENTRIES_PER_WORLD;
+        assertEquals("uuid-" + firstKept, entries.get(0).uuid());
+        assertEquals("uuid-2499", entries.get(entries.size() - 1).uuid());
+
+        // Updating an existing entry at capacity does not evict another entry.
+        assertTrue(bulkRoster.upsert(worldKey, entry("uuid-2499", "Renamed", 3, 99999L,
+                offer("enchant:minecraft:mending:1", "Mending I", 10))));
+        assertEquals(VillagerRoster.MAX_ENTRIES_PER_WORLD, bulkRoster.count(worldKey));
+        assertEquals("uuid-" + firstKept, bulkRoster.entries(worldKey).get(0).uuid());
+    }
+
+    @Test
+    void unchangedUpsertReturnsFalseAndDoesNotBumpVersion() {
+        VillagerRoster roster = new VillagerRoster();
+        VillagerRoster.Entry initial = entry("same-uuid", "Librarian", 3, 1000L,
+                offer("enchant:minecraft:mending:1", "Mending I", 12));
+        assertTrue(roster.upsert("local:world", initial));
+        long v1 = roster.version();
+
+        // Re-inspecting with a newer timestamp but identical fields is a no-op.
+        VillagerRoster.Entry reInspected = entry("same-uuid", "Librarian", 3, 5000L,
+                offer("enchant:minecraft:mending:1", "Mending I", 12));
+        assertFalse(roster.upsert("local:world", reInspected));
+        assertEquals(v1, roster.version());
+        assertEquals(1000L, roster.entries("local:world").get(0).updatedAt());
+
+        // Changing a trade cost is detected as a mutation.
+        VillagerRoster.Entry changed = entry("same-uuid", "Librarian", 3, 6000L,
+                offer("enchant:minecraft:mending:1", "Mending I", 10));
+        assertTrue(roster.upsert("local:world", changed));
+        assertTrue(roster.version() > v1);
+        assertEquals(10, roster.entries("local:world").get(0).trades().get(0).effectiveCost());
+    }
+
+    @Test
+    void loadRejectsOversizedFileWithoutOverwriting() throws Exception {
+        Path dir = Files.createTempDirectory("villager-roster-oversized");
+        Path file = dir.resolve(VillagerRosterFiles.FILE_NAME);
+        byte[] oversized = new byte[(int) VillagerRoster.MAX_FILE_BYTES + 1];
+        Arrays.fill(oversized, (byte) ' ');
+        Files.write(file, oversized);
+
+        VillagerRoster loaded = VillagerRoster.load(file);
+        assertFalse(loaded.readable());
+        assertFalse(loaded.save(file));
+        assertEquals(oversized.length, Files.size(file));
+    }
+
+    @Test
+    void loadClampsEntriesOffersAndStringsFromFile() throws Exception {
+        Path dir = Files.createTempDirectory("villager-roster-load-clamp");
+        Path file = dir.resolve(VillagerRosterFiles.FILE_NAME);
+        StringBuilder json = new StringBuilder();
+        json.append("{\"version\":1,\"worlds\":{\"w\":[");
+        int totalEntries = VillagerRoster.MAX_ENTRIES_PER_WORLD + 20;
+        String longName = "N".repeat(512);
+        String longDisplay = "D".repeat(512);
+        for (int i = 0; i < totalEntries; i++) {
+            if (i > 0) {
+                json.append(',');
+            }
+            json.append("{\"uuid\":\"u-").append(i).append("\",\"dimension\":\"minecraft:overworld\",")
+                    .append("\"x\":0,\"y\":64,\"z\":0,\"customName\":\"")
+                    .append(i == totalEntries - 1 ? longName : "ok")
+                    .append("\",\"profession\":\"minecraft:librarian\",\"level\":1,\"updatedAt\":")
+                    .append(i + 1)
+                    .append(",\"trades\":[");
+            if (i == totalEntries - 1) {
+                for (int t = 0; t < VillagerRoster.MAX_OFFERS_PER_ENTRY + 15; t++) {
+                    if (t > 0) {
+                        json.append(',');
+                    }
+                    json.append("{\"tradeId\":\"buy:minecraft:emerald:1:1\",\"displayName\":\"")
+                            .append(longDisplay)
+                            .append("\",\"enchantmentId\":\"\",\"enchantmentLevel\":0,\"itemId\":\"minecraft:emerald\",")
+                            .append("\"itemCount\":1,\"emeraldCost\":1,\"effectiveCost\":1,\"paysEmeralds\":true}");
+                }
+            }
+            json.append("]}");
+        }
+        json.append("]}}");
+        Files.writeString(file, json.toString());
+
+        VillagerRoster loaded = VillagerRoster.load(file);
+        assertTrue(loaded.readable());
+        assertEquals(VillagerRoster.MAX_ENTRIES_PER_WORLD, loaded.count("w"));
+        List<VillagerRoster.Entry> entries = loaded.entries("w");
+        assertEquals("u-20", entries.get(0).uuid());
+        VillagerRoster.Entry newest = entries.get(entries.size() - 1);
+        assertEquals("u-" + (totalEntries - 1), newest.uuid());
+        assertEquals(VillagerRoster.MAX_STRING_LENGTH, newest.customName().length());
+        assertEquals(VillagerRoster.MAX_OFFERS_PER_ENTRY, newest.trades().size());
+        assertEquals(VillagerRoster.MAX_STRING_LENGTH, newest.trades().get(0).displayName().length());
+    }
+
     private static List<VillagerRoster.WantedCheck> referenceEvaluateWanted(
             ProfessionPicks picks, List<VillagerRoster.Entry> entries) {
         List<VillagerRoster.WantedCheck> checks = new ArrayList<>();
